@@ -132,9 +132,9 @@ export const FAMILIES: Record<Kind, Family> = {
     writable: [
       'name', 'description', 'categories', 'resourceOwnerGroup', 'agentPool', 'dynamicForm', ...PRODUCT_STATES, 'hasTimeLimit', 'managerCanOverrideDuration',
       'limitType', 'ownershipMaxDuration', 'showPrice', 'price', 'icon', 'useFaIcon', 'faIcon', 'allowMultipleRequests', 'hasRiskFactor', 'riskFactor',
-      'maxCount', 'sourceIdentifier', 'visibility', 'returnOnUserDisable', 'requestComment', 'accessGroups',
+      'maxCount', 'sourceIdentifier', 'visibility', 'returnOnUserDisable', 'requestComment', 'accessGroups', 'approvalWorkflow',
     ],
-    fixed: ['code', 'approvalWorkflow', 'actions'],
+    fixed: ['code', 'actions'],
     ignored: ['productId'],
   },
 };
@@ -161,6 +161,7 @@ const REF_LISTS: Record<Exclude<RefKind, 'approvalWorkflow'>, { path(api: Public
 export class ItemReader {
   readonly api: PublicApi;
   private readonly lists = new Map<string, Promise<Any[]>>();
+  private workflows: Promise<Map<string, string | null>> | undefined;
 
   constructor(api: PublicApi) {
     this.api = api;
@@ -169,6 +170,7 @@ export class ItemReader {
   /** The lists are read again (after a write). */
   forget(): void {
     this.lists.clear();
+    this.workflows = undefined;
   }
 
   private memo(key: string, read: () => Promise<Any[]>): Promise<Any[]> {
@@ -237,6 +239,34 @@ export class ItemReader {
   }
 
   // --- references
+
+  /**
+   * The approval workflows that products here use, by GUID, with their names (the public API has no
+   * list of workflows: one product per workflow is read for its name).
+   */
+  approvalWorkflows(): Promise<Map<string, string | null>> {
+    let found = this.workflows;
+    if (!found) {
+      found = (async () => {
+        const byId = new Map<string, string | null>();
+        const first = new Map<string, Any>();
+        for (const row of await this.list('product')) {
+          const id = guidOf(row?.approvalWorkflow?.id);
+          if (id && !first.has(id)) first.set(id, row);
+        }
+        for (const [id, row] of first) {
+          const named = typeof row.approvalWorkflow?.name === 'string' ? row.approvalWorkflow.name : (await this.whole('product', row).catch(() => null))?.approvalWorkflow?.name;
+          byId.set(id, typeof named === 'string' && named ? named : null);
+        }
+        return byId;
+      })();
+      this.workflows = found;
+      found.catch(() => {
+        this.workflows = undefined;
+      });
+    }
+    return found;
+  }
 
   private async refs(kind: Exclude<RefKind, 'approvalWorkflow'>): Promise<Ref[]> {
     const def = REF_LISTS[kind];

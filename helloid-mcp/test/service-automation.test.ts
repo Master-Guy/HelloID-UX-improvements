@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { PublicApi } from '../src/serviceautomation/api.ts';
 import { KINDS } from '../src/serviceautomation/families.ts';
-import { hasSecret, maskItem, maskScript, restoreItem, restoreScript, showScriptLiterals } from '../src/serviceautomation/secrets.ts';
-import { auditLines, auditText, callOk, callTool, makeConfig, removeDir, resultText, startTestServer, tempDir, type TestServer } from './helpers.ts';
+import { hasSecret, maskItem, maskScript, restoreItem, restoreScript } from '../src/serviceautomation/secrets.ts';
+import type { AuditWriter } from '../src/audit.ts';
+import { auditLines, auditText, callOk, callTool, makeConfig, removeDir, resultText, startTestServer, tempDir, type TestServer, TOKEN } from './helpers.ts';
 import { type FakeApi, G, ID, KEY, PORTAL, SECRET, startFakeApi } from './service-automation-fake.ts';
 
 type Any = any;
@@ -31,9 +32,9 @@ let server: TestServer;
 let client: Client;
 const answers: string[] = [];
 
-async function start(environment: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): Promise<void> {
+async function start(environment: Record<string, unknown> = {}, extra: Record<string, unknown> = {}, audit?: AuditWriter): Promise<void> {
   const config = makeConfig(undefined, dir, { training: { baseUrl: PORTAL, mode: 'write', api: { key: KEY, secret: SECRET }, ...ALL_FLAGS, ...environment } }, extra);
-  server = await startTestServer(config, { fetch: fake.fetch, apiRetryMs: 1 });
+  server = await startTestServer(config, { fetch: fake.fetch, apiRetryMs: 1, ...(audit ? { audit } : {}) });
   client = await server.connect();
 }
 async function restart(environment: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): Promise<void> {
@@ -619,12 +620,42 @@ describe('products and categories', () => {
     assert.deepEqual([product.onApprove.length, product.accessGroups.length, product.actions.length], [1, 1, 1]);
   });
 
-  it('refuses another code, workflow or legacy actions', async () => {
+  it('refuses another code or legacy actions', async () => {
     await skip('product', file('product', { productId: ID.product, code: 'OTHER' }), /"code" of a product cannot be changed/);
-    await skip('product', file('product', { productId: ID.product, approvalWorkflow: { id: G(840) } }), /"approvalWorkflow" of a product cannot be changed/);
     await skip('product', file('product', { productId: ID.product, actions: [] }), /"actions" of a product cannot be changed/);
     await skip('product', file('product', { name: 'X', code: 'has-hyphen' }), /letters and digits/);
     await skip('product', file('product', { name: 'X', code: 'X1' }), /at least one category/);
+  });
+
+  it('approval workflow: one that a product uses, or a GUID of this environment (HelloID checks it)', async () => {
+    // A GUID that no product uses: sent, and HelloID refuses it
+    const unknown = await plan('product', file('product', { productId: ID.product, approvalWorkflow: { id: G(840) } }));
+    assert.match(unknown.overview, /used by no other product here: HelloID checks its ID/);
+    const failed = await apply(unknown.planId);
+    assert.equal(failed.failed, 1);
+    assert.match(failed.overview, /answered 400 for POST \/products/);
+    // One that HelloID has
+    fake.sent.length = 0;
+    await done('product', file('product', { productId: ID.product, approvalWorkflow: { id: ID.otherWorkflow, name: 'Manager' } }));
+    assert.deepEqual(fake.writes()[0]!.body.approvalWorkflow, { id: ID.otherWorkflow });
+    assert.equal(fake.data.products[0].approvalWorkflow.name, 'Manager');
+    // A new product of a file of this environment: its GUID is sent
+    fake.sent.length = 0;
+    const item = { productId: G(841), name: 'Pen', code: 'PEN1', categories: [{ id: ID.productCategory }], approvalWorkflow: { id: ID.otherWorkflow, name: 'Manager' } };
+    const here = await done('product', { ...file('product', item), exportedFrom: PORTAL });
+    assert.doesNotMatch(here.planned.overview, /default approval workflow/);
+    assert.deepEqual(fake.writes()[0]!.body.approvalWorkflow, { id: ID.otherWorkflow });
+  });
+
+  it('approval workflow of another environment: by the name of one that a product here uses', async () => {
+    const item = { productId: G(842), name: 'Desk', code: 'DESK1', categories: [{ id: ID.productCategory }], approvalWorkflow: { id: G(843), name: 'default' } };
+    const { planned } = await done('product', { ...file('product', item), exportedFrom: 'https://other.example.test' });
+    assert.doesNotMatch(planned.overview, /approval workflow/);
+    assert.deepEqual(fake.writes()[0]!.body.approvalWorkflow, { id: ID.workflow });
+    // A workflow that is not found, and nothing else changed: same, with the note
+    const unknown = await plan('product', { ...file('product', { ...item, approvalWorkflow: { id: G(844), name: 'Nowhere' } }), exportedFrom: 'https://other.example.test' });
+    assert.equal(unknown.entries[0].status, 'same');
+    assert.match(unknown.overview, /keeps its own approval workflow: "Nowhere" is not found here/);
   });
 
   it('groups are linked and unlinked one by one, without a post of the product', async () => {
@@ -676,7 +707,7 @@ describe('products and categories', () => {
     fake.sent.length = 0;
     assert.equal((await plan('product', file('product', { code: 'lapTOP1', name: 'Laptop' }))).entries[0].status, 'same', 'the code is compared case-insensitively');
     const again = await plan('product', file('product', { productId: G(864), code: 'laptop1', name: 'Laptop 2', approvalWorkflow: { id: G(865) } }));
-    assert.match(again.overview, /keeps its own approvalWorkflow/);
+    assert.match(again.overview, /keeps its own approval workflow: with ID '[^']+' is not found here/);
     await apply(again.planId);
     assert.equal(fake.writes()[0]!.body.code, 'LAPTOP1');
     assert.deepEqual(fake.writes()[0]!.body.approvalWorkflow, { id: ID.workflow });
@@ -729,30 +760,94 @@ describe('files', () => {
   });
 });
 
-describe('secret literals in scripts, shown when asked for', () => {
-  const show = (kind: string, args: Record<string, unknown>) => callTool(client, `helloid_get_${TOOLS[kind]![1]}`, env({ ...args, unmaskScriptLiterals: true }));
+describe('unmasked secrets, when asked for and allowed', () => {
+  /** A get with unmaskSecrets; its answer is not checked for secrets by afterEach. */
+  const show = (kind: string, args: Record<string, unknown>) => callTool(client, `helloid_get_${TOOLS[kind]![1]}`, env({ ...args, unmaskSecrets: true }));
 
-  it('shows them for that one item and that call, with one audit line without the value', async () => {
+  it('is refused without allowUnmaskedSecrets, and names the setting', async () => {
+    for (const kind of KINDS) {
+      const result = await show(kind, { name: kind === 'delegatedFormCategory' ? 'Users' : 'nothing' });
+      answers.push(JSON.stringify(result));
+      assert.equal(result.isError, true);
+      assert.match(resultText(result), kind === 'delegatedFormCategory' ? /environments\.training\.allowUnmaskedSecrets/ : /There is no|allowUnmaskedSecrets/);
+    }
+    const result = await show('variable', { name: 'Hidden' });
+    answers.push(JSON.stringify(result));
+    assert.match(resultText(result), /Refused: unmaskSecrets needs environments\.training\.allowUnmaskedSecrets in config\.json/);
+    assert.equal(auditLines(dir).at(-1)!.result, 'refused');
+  });
+
+  it('shows every secret of that one item and call, after one audit line without a value', async () => {
+    await restart({ allowUnmaskedSecrets: true });
     const before = auditLines(dir).length;
     const result = await show('automationTask', { name: 'Sync' });
     assert.notEqual(result.isError, true, resultText(result));
-    const text = JSON.stringify(result);
-    assert.match(text, /clear-literal-value/);
-    assert.doesNotMatch(text, /clear-task-value/, 'a secret variable stays masked');
-    assert.equal((result.structuredContent as Any).file.automationTask.variables[2].value, '***');
-    assert.match(resultText(result), /UNMASKED, as asked for \(unmaskScriptLiterals\): 1 shown, 0 still masked/);
+    const { file } = result.structuredContent as Any;
+    assert.equal(file.secretsIncluded, true);
+    assert.match(file.automationTask.variables[0].value, /\$password = "clear-literal-value"/);
+    assert.equal(file.automationTask.variables[2].value, 'clear-task-value', 'a secret variable too');
+    assert.match(resultText(result), /UNMASKED, as asked for \(unmaskSecrets\): 2 secret value\(s\)/);
+    for (const [kind, name, pattern] of [
+      ['variable', 'Hidden', /clear-variable-value/],
+      ['variable', 'ApiToken', /clear-named-value/],
+      ['dataSource', 'Colours', /clear-row-value/],
+      ['dataSource', 'People', /clear-input-value/],
+      ['dynamicForm', 'User form', /clear-default-value/],
+      ['product', 'Office', /clear-action-value/],
+    ] as const) {
+      const shown = await show(kind, { name });
+      assert.match(JSON.stringify(shown.structuredContent), pattern, kind);
+    }
     const lines = auditLines(dir).slice(before);
-    assert.equal(lines.length, 1);
-    assert.equal(lines[0]!.arguments.unmaskScriptLiterals, true);
-    assert.match(lines[0]!.summary, new RegExp(`task "Sync" \\(${ID.task}\\).*UNMASKED`));
+    assert.equal(lines.length, 7, 'one line per use');
+    assert.equal(lines[0]!.arguments.unmasked, true);
+    assert.match(lines[0]!.summary, new RegExp(`task "Sync" \\(${ID.task}\\).*UNMASKED.*2 secret value`));
     assert.doesNotMatch(auditText(dir), /clear-/);
-    // Not remembered
-    const next = await get('automationTask', { name: 'Sync' });
-    assert.match(next.automationTask.variables[0].value, /\$password = "\*\*\*"/);
+    // Not remembered, and nowhere else
+    assert.match((await get('automationTask', { name: 'Sync' })).automationTask.variables[0].value, /\$password = "\*\*\*"/);
+    const listed = await ok('helloid_list_variables', { unmaskSecrets: true });
+    assert.equal(listed.items.find((v: Any) => v.name === 'Hidden').values.value, '***');
+    const exported = await ok('helloid_export_service_automation', { area: 'Automation', unmaskSecrets: true });
+    answers.push(((await client.readResource({ uri: exported.uri })).contents[0] as Any).text);
   });
 
-  it('a file that was shown can be planned, and the plan masks again', async () => {
-    fake.data.tasks[0].variables.pop(); // (the secret variable)
+  it('never shows the server\'s own credentials', async () => {
+    await restart({ allowUnmaskedSecrets: true });
+    const session = server.running.context.sessions.get('training', PORTAL);
+    const sessionToken = `eyJ${'s'.repeat(20)}.${'t'.repeat(20)}.u`;
+    session.setToken(sessionToken);
+    session.jar.replace([{ name: 'hid', value: 'session-cookie-value', domain: 'sa.example.test', path: '/' }], 'sa.example.test');
+    const encoded = Buffer.from(`${KEY}:${SECRET}`).toString('base64');
+    for (const credential of [KEY, SECRET, encoded, TOKEN, sessionToken, 'session-cookie-value']) {
+      fake.data.variables[1].value = `tenant-secret ${credential} more`;
+      const result = await show('variable', { name: 'Hidden' });
+      assert.equal(result.isError, true, credential);
+      assert.match(resultText(result), new RegExp(`Refused: variable "Hidden" \\(${ID.secret}\\) contains a credential of this server`));
+      assert.doesNotMatch(JSON.stringify(result), /tenant-secret/);
+      const line = auditLines(dir).at(-1)!;
+      assert.deepEqual([line.result, line.arguments.unmasked], ['refused', true]);
+      assert.ok(!auditText(dir).includes(credential));
+    }
+    fake.data.tasks[0].variables[0].value = `$k = "${KEY}"`; // (in a script, as a literal)
+    assert.equal((await show('automationTask', { name: 'Sync' })).isError, true);
+    fake.data.variables[1].value = 'tenant-secret';
+    assert.match(JSON.stringify((await show('variable', { name: 'Hidden' })).structuredContent), /tenant-secret/, 'without one, it is shown');
+  });
+
+  it('is not given when its audit line cannot be written; other calls are', async () => {
+    const failing: AuditWriter = { write: async (_entry, options) => { if (options?.strict) throw new Error('disk full'); } };
+    await server.close();
+    await start({ allowUnmaskedSecrets: true }, {}, failing);
+    const result = await show('variable', { name: 'Hidden' });
+    assert.equal(result.isError, true);
+    assert.match(resultText(result), /Refused: the audit log could not be written/);
+    assert.doesNotMatch(JSON.stringify(result), /clear-/);
+    await ok('helloid_list_variables');
+  });
+
+  it('a file that was shown can be planned: the plan masks again, and HelloID keeps what was masked', async () => {
+    await restart({ allowUnmaskedSecrets: true });
+    fake.data.tasks[0].variables.pop(); // (a task with a secret variable is refused)
     const { file: shown } = (await show('automationTask', { id: ID.task })).structuredContent as Any;
     shown.automationTask.variables[0].value += '# more';
     const planned = await plan('automationTask', shown);
@@ -760,38 +855,25 @@ describe('secret literals in scripts, shown when asked for', () => {
     assert.match(planned.overview, /# more/);
     await apply(planned.planId);
     assert.match(fake.writes()[0]!.body.powerShellScript, /clear-literal-value/);
+    // A variable: the shown value is a value like any other; the plan does not show it
+    const { file: variable } = (await show('variable', { name: 'Hidden' })).structuredContent as Any;
+    variable.variable.value = 'clear-changed-value';
+    const second = await plan('variable', variable);
+    assert.deepEqual(second.entries[0].details, ['value: "***" -> "***"']);
+    await apply(second.planId);
+    assert.equal(fake.data.variables[1].value, 'clear-changed-value');
+    // A file with some values masked and some shown
+    const { file: source } = (await show('dataSource', { name: 'Colours' })).structuredContent as Any;
+    source.dataSource.value.push({ name: 'green', password: '***' });
+    const refusedPlan = await plan('dataSource', source);
+    assert.match(refusedPlan.overview, /can't be found here/, 'a masked secret of a new row in an existing item');
   });
 
-  it('everything else stays masked in every kind', async () => {
-    for (const [kind, name] of [['delegatedForm', 'Create user'], ['dataSource', 'People'], ['dataSource', 'Colours'], ['product', 'Office']] as const) {
-      const result = await show(kind, { name });
-      answers.push(JSON.stringify(result)); // (no secret literal in these: nothing clear at all)
-      assert.notEqual(result.isError, true, resultText(result));
-      assert.match(resultText(result), /0 shown/);
-    }
-    const jwt = `eyJ${'a'.repeat(20)}.${'b'.repeat(20)}.c`;
-    const item = {
-      name: 'x',
-      variables: [{ name: 'v', value: 'variable-secret', secret: true }],
-      rows: [{ apiKey: 'row-secret' }],
-      script: ['$password = "shown-literal"', '$a = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="', `$token = "${jwt}"`, '$secret = "my variable-secret here"', '$pwd = "row-secret"', `$apiKey = "${KEY}"`, '$accessToken = "Bearer abc"'].join('\n'),
-    };
-    const { item: out, shown, kept } = showScriptLiterals(item, [KEY, SECRET]);
-    assert.deepEqual([shown, kept], [1, 6]);
-    assert.equal(out.script.split('\n')[0], '$password = "shown-literal"');
-    assert.doesNotMatch(JSON.stringify(out), /variable-secret|row-secret|QWxh|eyJ|Bearer abc|fake-api/);
-  });
-
-  it('is only on the get tools of kinds with scripts', async () => {
+  it('is on every get tool, and only there', async () => {
     const tools = (await client.listTools()).tools;
-    const having = tools.filter((t) => 'unmaskScriptLiterals' in ((t.inputSchema.properties ?? {}) as object));
-    assert.deepEqual(having.map((t) => t.name).sort(), ['helloid_get_automation_task', 'helloid_get_data_source', 'helloid_get_delegated_form', 'helloid_get_product']);
-    for (const tool of having) assert.match(JSON.stringify(tool.inputSchema), /ONLY when the user explicitly asked/);
-    // (another tool ignores it)
-    const listed = await ok('helloid_list_automation_tasks', { unmaskScriptLiterals: true });
-    assert.ok(listed.total > 0);
-    const variable = await ok('helloid_get_variable', { name: 'Hidden', unmaskScriptLiterals: true });
-    assert.equal(variable.file.variable.value, '***');
+    const having = tools.filter((t) => 'unmaskSecrets' in ((t.inputSchema.properties ?? {}) as object)).map((t) => t.name).sort();
+    assert.deepEqual(having, Object.values(TOOLS).map(([, one]) => `helloid_get_${one}`).sort());
+    for (const tool of tools.filter((t) => having.includes(t.name))) assert.match(JSON.stringify(tool.inputSchema), /ONLY when the user explicitly asked/);
   });
 });
 
@@ -827,5 +909,127 @@ describe('secrets in scripts', () => {
     assert.deepEqual(restoreItem({ secret: true, value: '***' }, undefined), { item: { secret: true, value: '' }, emptied: true });
     assert.equal(hasSecret(maskItem({ name: 'ApiKey', value: 'x' })), false);
     assert.equal(hasSecret({ name: 'ApiKey', value: 'x' }), true);
+  });
+});
+
+describe('deletes', () => {
+  const planDelete = (kind: string, id: string) => ok('helloid_plan_service_automation_delete', { kind, id });
+  const applyDelete = (planId: string, confirmName: string) => ok('helloid_apply_service_automation_delete', { planId, confirmName });
+
+  it('needs mode write, allowDelete and the write flag of the area', async () => {
+    await refused('helloid_plan_service_automation_delete', { kind: 'product', id: ID.product }, /allowDelete is false/);
+    await restart({ allowDelete: true, allowWriteSelfService: false });
+    await refused('helloid_plan_service_automation_delete', { kind: 'product', id: ID.product }, /allowWriteSelfService is false/);
+    await restart({ allowDelete: true, mode: 'plan' });
+    await refused('helloid_plan_service_automation_delete', { kind: 'product', id: ID.product }, /needs mode "write"/);
+    await restart({ allowDelete: true }, { safety: { readOnly: true } });
+    await refused('helloid_apply_service_automation_delete', { planId: 'x', confirmName: 'x' }, /safety\.readOnly is true/);
+    assert.deepEqual(fake.writes(), []);
+  });
+
+  it('a product: planned with warnings, confirmName exactly, deleted and read back, in the audit masked', async () => {
+    await restart({ allowDelete: true });
+    const planned = await planDelete('product', ID.product);
+    assert.equal(planned.name, 'Office');
+    assert.equal(planned.deleteRequest, `DELETE /api/v1/products/${ID.product}`);
+    assert.ok(planned.warnings.some((w: string) => /1 group\(s\): "Users"/.test(w)));
+    assert.deepEqual(fake.writes(), [], 'planning deletes nothing');
+    await refused('helloid_apply_service_automation_delete', { planId: planned.planId, confirmName: 'office' }, /not exactly the current name/);
+    const again = await planDelete('product', ID.product);
+    const done = await applyDelete(again.planId, 'Office');
+    assert.equal(done.deleted, true);
+    assert.deepEqual(fake.writes().map((w) => [w.method, w.path]), [['DELETE', `/api/v1/products/${ID.product}`]]);
+    assert.equal(fake.data.products.length, 0);
+    const line = auditLines(dir).findLast((l) => l.tool === 'helloid_apply_service_automation_delete' && l.result === 'ok');
+    assert.equal(line?.changes?.[0]?.after, null);
+    await refused('helloid_apply_service_automation_delete', { planId: again.planId, confirmName: 'Office' }, /./);
+  });
+
+  it('a variable by its name; scripts that mention it are listed', async () => {
+    await restart({ allowDelete: true });
+    const planned = await planDelete('variable', ID.secret);
+    assert.deepEqual(planned.usedBy.delegated_forms, [`"Create user" (${ID.form})`]);
+    await applyDelete(planned.planId, 'Hidden');
+    assert.deepEqual(fake.writes().map((w) => w.path), ['/api/v1/automation/variable/Hidden']);
+  });
+
+  it('refuses what would break something', async () => {
+    await restart({ allowDelete: true });
+    await refused('helloid_plan_service_automation_delete', { kind: 'dynamicForm', id: ID.dynamic }, /"Create user".*"Office".* use this dynamic form/);
+    await refused('helloid_plan_service_automation_delete', { kind: 'dataSource', id: ID.psSource }, /"User form".* use this data source/);
+    await refused('helloid_plan_service_automation_delete', { kind: 'dataSource', id: ID.nativeSource }, /native data source/);
+    await refused('helloid_plan_service_automation_delete', { kind: 'productCategory', id: ID.productCategory }, /only category of product\(s\) "Office"/);
+    const other = await planDelete('productCategory', ID.otherCategory);
+    assert.deepEqual(other.usedBy, {});
+    assert.deepEqual(fake.writes(), []);
+  });
+
+  it('refuses when the item or what uses it changed since the plan', async () => {
+    await restart({ allowDelete: true });
+    const planned = await planDelete('delegatedFormCategory', ID.category);
+    assert.deepEqual(planned.usedBy.delegated_forms, [`"Create user" (${ID.form})`]);
+    fake.data.delegatedForms[0].categoryGuids = [];
+    await refused('helloid_apply_service_automation_delete', { planId: planned.planId, confirmName: 'Users' }, /plan again/i);
+    assert.deepEqual(fake.writes(), []);
+  });
+
+  it('areas it may not read are not checked, and say so', async () => {
+    await restart({ allowDelete: true, allowReadDelegatedForms: false, allowWriteDelegatedForms: false });
+    const planned = await planDelete('dynamicForm', ID.dynamic).catch(() => null);
+    assert.equal(planned, null, 'the product still uses it');
+    fake.data.products[0].dynamicForm = null;
+    const now = await planDelete('dynamicForm', ID.dynamic);
+    assert.ok(now.warnings.some((w: string) => /not checked \(no allowRead flag\): DelegatedForms/.test(w)));
+  });
+});
+
+describe('console', () => {
+  const lines: string[] = [];
+  const logger = { info: (m: string) => lines.push(`INFO ${m}`), warn: (m: string) => lines.push(`WARN ${m}`), error: (m: string) => lines.push(`ERROR ${m}`) };
+  async function withLogger(console: Record<string, boolean> = {}, environment: Record<string, unknown> = {}): Promise<void> {
+    await server.close();
+    lines.length = 0;
+    const config = makeConfig(undefined, dir, { training: { baseUrl: PORTAL, mode: 'write', api: { key: KEY, secret: SECRET }, ...ALL_FLAGS, ...environment } }, { console: { sessions: false, ...console } });
+    server = await startTestServer(config, { fetch: fake.fetch, apiRetryMs: 1, logger });
+    client = await server.connect();
+  }
+
+  it('by default: changes with their items, refusals and failures; not reads', async () => {
+    await withLogger();
+    await ok('helloid_list_variables');
+    await done('variable', file('variable', { name: 'BaseUrl', value: 'new' }));
+    await refused('helloid_plan_service_automation_delete', { kind: 'product', id: ID.product }, /allowDelete/);
+    assert.equal(lines.length, 2, lines.join('\n'));
+    assert.match(lines[0]!, /^INFO CHANGED helloid_apply_service_automation \(training\) \d+\.\ds: 1 item\(s\) of Automation done\. Items: variable "BaseUrl"/);
+    assert.match(lines[1]!, /^WARN REFUSED helloid_plan_service_automation_delete \(training\) [\d.]+s: environments\.training\.allowDelete is false/);
+    // A delete names its item once; a plan is PLAN
+    await withLogger({ reads: true }, { allowDelete: true });
+    const planned = await ok('helloid_plan_service_automation_delete', { kind: 'variable', id: ID.plain });
+    await ok('helloid_apply_service_automation_delete', { planId: planned.planId, confirmName: 'BaseUrl' });
+    assert.match(lines[0]!, /^INFO PLAN helloid_plan_service_automation_delete /);
+    assert.match(lines[1]!, /^INFO CHANGED helloid_apply_service_automation_delete .*Deleted the variable "BaseUrl"/);
+    assert.doesNotMatch(lines[1]!, /Items:/);
+  });
+
+  it('reads when asked; nothing when everything is off; never a secret', async () => {
+    await withLogger({ reads: true }, { allowUnmaskedSecrets: true });
+    await ok('helloid_list_variables');
+    // (not in answers: this answer has the secret)
+    assert.notEqual((await callTool(client, 'helloid_get_variable', env({ id: ID.secret, unmaskSecrets: true }))).isError, true);
+    assert.equal(lines.length, 2);
+    assert.match(lines[0]!, /^INFO read helloid_list_variables/);
+    assert.match(lines[1]!, /UNMASKED/);
+    assert.doesNotMatch(lines.join('\n'), /clear-/);
+    // An environment's own settings over the general ones
+    await withLogger({ reads: true }, { console: { reads: false, changes: false } });
+    await ok('helloid_list_variables');
+    fake.sent.length = 0;
+    await done('variable', file('variable', { name: 'BaseUrl', value: 'third' }));
+    assert.deepEqual(lines, []);
+    await withLogger({ changes: false, refusals: false, errors: false, reads: false });
+    fake.sent.length = 0;
+    await done('variable', file('variable', { name: 'BaseUrl', value: 'other' }));
+    await refused('helloid_plan_service_automation_delete', { kind: 'product', id: ID.product }, /allowDelete/);
+    assert.deepEqual(lines, []);
   });
 });

@@ -60,31 +60,40 @@ export function maskForAudit(value: unknown, key?: string): unknown {
 }
 
 export interface AuditWriter {
-  write(entry: Omit<AuditEntry, 'time'>): Promise<void>;
+  /** strict: a failure to write is thrown (the call must then be refused); otherwise it is logged. */
+  write(entry: Omit<AuditEntry, 'time'>, options?: { strict?: boolean }): Promise<void>;
 }
 
 export class AuditLog implements AuditWriter {
   private readonly dir: string;
+  /** The folders of environments that have their own. */
+  private readonly dirs: ReadonlyMap<string, string>;
   private readonly now: () => number;
   private readonly logger: Logger;
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(dir: string, options: { now?: () => number; logger: Logger }) {
+  constructor(dir: string, options: { now?: () => number; logger: Logger; environmentDirs?: ReadonlyMap<string, string> }) {
     this.dir = dir;
+    this.dirs = options.environmentDirs ?? new Map();
     this.now = options.now ?? Date.now;
     this.logger = options.logger;
   }
 
+  /** The folder of an environment (audit.dir, or its own). */
+  dirFor(environment: string | null = null): string {
+    return (environment !== null && this.dirs.get(environment)) || this.dir;
+  }
+
   /** The file of a day. */
-  fileFor(time: Date): string {
-    return join(this.dir, `${time.toISOString().slice(0, 10)}.jsonl`);
+  fileFor(time: Date, environment: string | null = null): string {
+    return join(this.dirFor(environment), `${time.toISOString().slice(0, 10)}.jsonl`);
   }
 
   /**
    * Appends one line. Lines are written one after the other. A failure to write is logged to
    * stderr; it does not fail the tool call.
    */
-  write(entry: Omit<AuditEntry, 'time'>): Promise<void> {
+  write(entry: Omit<AuditEntry, 'time'>, options: { strict?: boolean } = {}): Promise<void> {
     const time = new Date(this.now());
     const line: AuditEntry = {
       time: time.toISOString(),
@@ -97,15 +106,15 @@ export class AuditLog implements AuditWriter {
       ...(entry.changes ? { changes: entry.changes.map((change) => maskForAudit(change) as AuditChange) } : {}),
     };
     const text = `${JSON.stringify(line)}\n`;
-    const file = this.fileFor(time);
-    this.queue = this.queue
-      .then(async () => {
-        await mkdir(this.dir, { recursive: true });
-        await appendFile(file, text, 'utf8');
-      })
-      .catch((error: unknown) => {
-        this.logger.error(`Could not write the audit log ${file}: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    return this.queue;
+    const file = this.fileFor(time, entry.environment);
+    const dir = this.dirFor(entry.environment);
+    const written = this.queue.then(async () => {
+      await mkdir(dir, { recursive: true });
+      await appendFile(file, text, 'utf8');
+    });
+    this.queue = written.catch((error: unknown) => {
+      this.logger.error(`Could not write the audit log ${file}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    return options.strict ? written : this.queue;
   }
 }

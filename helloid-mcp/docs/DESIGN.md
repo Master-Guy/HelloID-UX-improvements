@@ -80,6 +80,7 @@ helloid-mcp/
       "allowEnforce": false,
       "allowDryRun": false,
       "allowExportSecrets": false,
+      "allowUnmaskedSecrets": false,
       "allowReadAutomation": false,
       "allowWriteAutomation": false,
       "allowReadDelegatedForms": false,
@@ -109,8 +110,11 @@ helloid-mcp/
 - `allowEnforce` (default false): a full enforcement (`helloid_plan_enforcement`, `helloid_apply_enforcement`) works only when true and mode is `write`; the plan runs an evaluation, so it also needs `allowEvaluate`.
 - `allowDryRun` (default false): HelloID's dry runs of target system scripts (`helloid_dryrun_*`, see "Target system scripts") work only when true. Like `allowEvaluate` it needs no mode, and `safety.readOnly` does not switch it off (decided so for consistency: a dry run changes nothing when the script follows the dry-run rule, and the server only sends scripts the DryRun check finds nothing in). To stop dry runs, set it false.
 - `allowExportSecrets` (default false): reserved. Validated, but no tool uses it yet: the server has no export to a local file. When it has one, the flag allows plain-text secrets in that local file only; never in a tool answer, the export resource in memory (`helloid-export://`) or the audit log.
+- `allowUnmaskedSecrets` (default false): Claude may ask for the secrets of one Service Automation item unmasked (`unmaskSecrets` on a get tool, see Service Automation). Without it, that is refused.
 - `allowRead<Area>`, `allowWrite<Area>` (default false) and `api` (optional): see Service Automation.
 - `login` (optional): `{ "provider"?: string, "username"?: string }`, both optional, non-empty (trimmed). See Chrome and login.
+- `console` (all optional): what the server writes to its console (stderr), one line per tool call: `changes` (default true: calls that changed HelloID, with the items changed), `refusals` (default true), `errors` (default true), `reads` (default false: read and plan calls), `sessions` (default true: MCP sessions that start and close). A line has the tool, the environment, the duration and the call's summary, which is the audit line's summary and never has a secret value; tokens are redacted.
+- Per environment (optional): `audit: { dir }`, its own audit folder instead of `audit.dir` (calls without an environment stay in `audit.dir`); `console: { changes?, refusals?, errors?, reads? }` over the general `console` settings for that environment's calls.
 - `safety.readOnly` true overrides every environment to `read` (so every apply, delete, retry, approve and enforcement tool is refused). `allowEvaluate` and `allowDryRun` need no mode, so they still work.
 
 ## Callers: who may use the server
@@ -362,7 +366,7 @@ No other kinds can be deleted.
 
 ## Service Automation and other admin areas (agreed direction)
 
-Background: `reports/HelloID Service Automation export plan 3.md`. Until a part below is worked out here as agreed behaviour, it is not built. Where this section differs from the sections above, the sections above and "Service Automation" below describe the server as it is now. Not built: everything not in "Service Automation" below (deletes, runs, approval workflows, Directory, Applications, Security, Settings, backup and restore).
+Background: `reports/HelloID Service Automation export plan 3.md`. Until a part below is worked out here as agreed behaviour, it is not built. Where this section differs from the sections above, the sections above and "Service Automation" below describe the server as it is now. Not built: everything not in "Service Automation" below (runs, approval workflows themselves, Directory, Applications, Security, Settings, backup and restore).
 
 Agreed with the user:
 - The server will also cover Service Automation, Directory, Applications, Security and Settings. The userscripts and `Export-HelloID.ps1` are extended in the same project (this replaces, for this extension, the line under Technology that they are not changed).
@@ -413,7 +417,26 @@ Agreed and built (described in the sections above):
 | SelfService | `productCategory` | `GET /selfservice/categories` | `POST /selfservice/categories` |
 | SelfService | `product` | `GET /products`, `GET /products/{guid}` (only this has the actions) | `POST /products`, `POST /groups/{group}/selfserviceproducts`, `DELETE /groups/{group}/selfserviceproducts/{product}` (unlink) |
 
-No object is deleted and nothing is run.
+Nothing is run. One item at a time can be deleted (see Deletes below).
+
+### Approval workflow of a product
+
+The public API has no list of approval workflows, but a product has `approvalWorkflow {id, name}` and HelloID refuses (400) a GUID it does not have. The workflow of a product in a file is set (new and existing products) when: a product in the target uses it (by GUID, else by name; one product per workflow is read for the name), or the file's `exportedFrom` is the target's `baseUrl` host, or it is the same product. Otherwise a new product gets HelloID's default workflow and an existing one keeps its own; the plan says so.
+
+### Deletes
+
+`helloid_plan_service_automation_delete` (`kind`, `id`) and `helloid_apply_service_automation_delete` (`planId`, `confirmName`), like the Provisioning delete tools: mode `write`, `allowDelete`, and `allowRead<Area>` + `allowWrite<Area>` of the item's area; no login. The plan reads the item and what still uses it, in the areas the environment may read (the others are named as not checked), and refuses: a native data source; a data source that a dynamic form uses; a dynamic form that a delegated form or product uses; the only category of a product. Warnings: the delegated forms or products that lose a category, the groups and actions of a product, the scripts that mention a variable's name. Apply reads the item and its users again (fingerprints), needs `confirmName` exactly, deletes, reads back that it is gone from the list, and audits the item as it was (masked) with `after` null.
+
+| Kind | Delete request |
+|---|---|
+| variable | `DELETE /automation/variable/{name}` (by GUID HelloID answers 500) |
+| automationTask | `DELETE /automationtasks/powershell/{guid}` (soft delete: it leaves the list) |
+| delegatedFormCategory | `DELETE /delegatedformcategories/{guid}` |
+| delegatedForm | `DELETE /delegatedforms/{guid}` |
+| dataSource | `DELETE /datasource/{guid}` |
+| dynamicForm | `DELETE /forms/{formOriginalGUID}` |
+| productCategory | `DELETE /selfservice/categories/{guid}` |
+| product | `DELETE /products/{guid}` |
 
 ### Tools
 
@@ -423,11 +446,13 @@ No object is deleted and nothing is run.
 
 ### Secrets
 
-- Never to Claude and never in the audit: secret entries, secret-named values (also in lists), objects whose name matches the secret pattern (their value), the fixed input of a data source and the default of a password field, and secret literals in scripts (below). `***` keeps the value in HelloID.
+- Never to Claude (except with `unmaskSecrets`, below) and never in the audit: secret entries, secret-named values (also in lists), objects whose name matches the secret pattern (their value), the fixed input of a data source and the default of a password field, and secret literals in scripts (below). `***` keeps the value in HelloID.
 - Variables: a masked value is never written. The API cannot change a variable without its value, so a variable with a masked value and another change is refused; a new one is made empty and reported. A given value of a secret is always written: the plan does not say whether it is the same.
 - Scripts are free text: they are scanned for a literal given to a secret-named variable or parameter. Such a literal is replaced by `***` and reported as a warning with its line. On apply, `***` in a script gets the literal back when the script in HelloID has exactly one for the same name; else the item is refused. The scan can miss secrets.
-- Showing them (owner decision): the `helloid_get_*` tools of kinds with scripts (tasks, delegated forms, data sources, products) have `unmaskScriptLiterals` (default false), for the one item of that call; only to be used when the user asked for it. It shows secret literals in scripts and nothing else. Never on a list, export, compare or plan, and not remembered. The audit line of the call says that it was used, for which item (kind, name, ID) and how many literals were shown, never a value. Always masked, whatever the parameter says: values of secret variables, what is marked as a secret, secret-named values and lists, inputs and password defaults, the API credentials, and in scripts the value of a Basic or Bearer authorization, tokens (JWT) and literals with a value in them that is masked elsewhere in the item. A masked literal in a file that is planned still keeps the value in HelloID.
-- Open: whether Claude may ever see values of secret variables and other marked secrets is asked to the owner. Until then: never.
+- Showing them (owner decision): every `helloid_get_*` tool of Service Automation has `unmaskSecrets` (default false), for the one item of that call; only to be used when the user asked for it. It needs `allowUnmaskedSecrets` for the environment; without it the call is refused and names that setting. With it, the item's secrets are shown: secret variables, what is marked as a secret, secret-named values and lists, inputs and password defaults, and the literals in scripts. Never on a list, export, compare or plan, and not remembered. The server's own credentials are never shown, whatever the setting: the API key and secret (also encoded), the bearer token of `config.json`, and the session cookies and token of the environment. When one of them is anywhere in the item, the whole call is refused (the audit line says so, never the value).
+- The audit line of such a call has the item (kind, name, ID), the fact (`unmasked: true` in its arguments, and the summary) and the number of values shown, never a value. The answer is only given after that line is written: when it cannot be written, the call is refused (other calls only log that failure).
+- A file that was shown unmasked can be planned: its secrets are values like any other (a secret that is given is always a change; tasks with secret variables are refused).
+- Decided (owner): unmasked secrets only with `allowUnmaskedSecrets` and `unmaskSecrets`, as above.
 
 ### Import rules (the import traps of report 3)
 
@@ -447,7 +472,7 @@ No object is deleted and nothing is run.
 1. Confirmed by the owner: flags are checked per call (a refusal names the flag), and the tools stay visible. To be confirmed: a write flag without its read flag is refused at the call, not at startup.
 2. Reading the names of referenced objects of another area (groups, agent pools, dynamic forms, data sources) needs only the flag of the call's own area; only GUID and name are used.
 3. Confirmed by the owner: new products get visibility `Disabled` and new delegated forms are made disabled. To be confirmed: product categories as the file has them.
-4. Confirmed by the owner: secret literals in scripts are masked by default, and can be asked for (see Secrets). To be confirmed: Basic and Bearer values, tokens and literals that hold a masked value of the same item stay masked.
+4. Confirmed by the owner: secrets, also literals in scripts, are masked by default, and can be asked for with `allowUnmaskedSecrets` (see Secrets).
 5. Variables whose name matches the secret pattern are treated as secret, also without the flag.
 6. A variable cannot be renamed and its secret flag cannot be changed.
 7. Tasks: only PowerShell tasks without a template are updated; new tasks only of container 1 (product tasks were not tested). Name, agent pool, script and variables can change.

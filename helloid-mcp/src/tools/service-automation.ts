@@ -5,11 +5,11 @@ import { z } from 'zod';
 import type { AuditChange } from '../audit.ts';
 import { type Area, AREAS } from '../config.ts';
 import { errorMessage } from '../log.ts';
-import { requireArea } from '../safety.ts';
+import { RefusedError, requireArea } from '../safety.ts';
 import { PublicApi } from '../serviceautomation/api.ts';
 import { type Any, FAMILIES, type Family, ItemReader, KINDS } from '../serviceautomation/families.ts';
 import { applyEntries, classify, type PlanEntry, planItems, readState, toDo } from '../serviceautomation/plan.ts';
-import { maskItem, possibleSecrets, scriptWarnings, secretsOf, showScriptLiterals } from '../serviceautomation/secrets.ts';
+import { maskItem, possibleSecrets, scriptWarnings, hasCredential, secretCount, secretsOf } from '../serviceautomation/secrets.ts';
 import type { AppContext } from './context.ts';
 import { defineTool, page, pageOutput, pageText, pagingInput, readAnnotations, type ResolvedEnvironment, type ToolGroup } from './helpers.ts';
 
@@ -76,13 +76,19 @@ function listTool(family: Family) {
   });
 }
 
-const unmaskScriptLiterals = z
+const unmaskSecrets = z
   .boolean()
   .default(false)
   .describe(
-    'ONLY when the user explicitly asked to see the secret literals in the scripts of this item: shows them instead of "***", for this call. ' +
-      'Never set it on your own initiative. Every use is in the audit log. Other secrets (variables, marked secrets, credentials, tokens) stay masked.',
+    'ONLY when the user explicitly asked to see the secrets of this item: shows them unmasked (secret values, marked secrets, literals in scripts), ' +
+      'for this call only. Never set it on your own initiative. Needs allowUnmaskedSecrets for the environment in config.json; every use is in the audit log.',
   );
+
+/** The server's own credentials for an environment: never shown. */
+function credentialsOf(environment: ResolvedEnvironment, context: AppContext, reader: ItemReader): string[] {
+  const session = environment.session;
+  return [...reader.api.hidden, context.config.auth.bearerToken, ...(session.token ? [session.token] : []), ...session.jar.all().map((cookie) => cookie.value)];
+}
 
 function getTool(family: Family) {
   const one = family.label;
@@ -91,7 +97,8 @@ function getTool(family: Family) {
     title: `Get a ${one}`,
     description:
       `One ${one} of Service Automation (public API) as its export file (as Export-HelloID.ps1 writes it): the item under "${family.kind}", ` +
-      'the names of what it refers to, and which values are secrets ("***"). Secret literals in scripts are masked too, with a warning. ' +
+      'the names of what it refers to, and which values are secrets ("***"). Secret literals in scripts are masked too, with a warning; ' +
+        'unmaskSecrets shows them, only when the user asked for it and the environment allows it. ' +
       `Change it and give the file to helloid_plan_service_automation. Changes nothing. ${flagText(family.area)}`,
     access: 'read',
     area: family.area,
@@ -99,23 +106,35 @@ function getTool(family: Family) {
     input: {
       id: z.string().min(1).optional().describe('Its ID (GUID)'),
       name: z.string().min(1).optional().describe(`Its name, instead of id${family.kind === 'product' ? ' (or the code of the product)' : ''}; refused when several have it`),
-      ...(family.scripts ? { unmaskScriptLiterals } : {}),
+      unmaskSecrets,
     },
     output: { file: z.record(z.string(), z.unknown()).describe('The export file'), warnings: z.array(z.string()) },
     annotations: readAnnotations,
+    // (the audit would mask a name with "Secret" in it: the fact as "unmasked")
+    auditArguments: ({ unmaskSecrets: asked, ...args }) => ({ ...args, unmasked: asked === true }),
     async handler(call, context) {
       const reader = readerFor(call.environment, context, call.signal);
       const item = await reader.find(family.kind, { id: call.args.id, name: call.args.name });
-      // (for this call only; the summary is in the audit line: the item and the fact, never a value)
-      if (family.scripts && (call.args as { unmaskScriptLiterals?: boolean }).unmaskScriptLiterals === true) {
-        const { item: shownItem, shown, kept } = showScriptLiterals(item, [...reader.api.hidden]);
+      // (for this call only; the summary is the audit line: the item and the fact, never a value)
+      if (call.args.unmaskSecrets === true) {
+        const { name, config } = call.environment;
+        if (!config.allowUnmaskedSecrets) {
+          throw new RefusedError(`Refused: unmaskSecrets needs environments.${name}.allowUnmaskedSecrets in config.json, which is false.`);
+        }
+        // (the server's own credentials are never shown: not the item either, when it has one)
+        if (hasCredential(item, credentialsOf(call.environment, context, reader))) {
+          throw new RefusedError(
+            `Refused: ${one} "${family.nameOf(item)}" (${String(item[family.idKey])}) contains a credential of this server (its API key or secret, bearer token or session), so its secrets are not shown unmasked.`,
+          );
+        }
+        const count = secretCount(item);
         return {
-          summary:
-            `${one} "${family.nameOf(item)}" (${String(item[family.idKey])}): the secret literals in its scripts are shown UNMASKED, as asked for (unmaskScriptLiterals): ${shown} shown, ${kept} still masked.`,
+          summary: `${one} "${family.nameOf(item)}" (${String(item[family.idKey])}): its secrets are shown UNMASKED, as asked for (unmaskSecrets): ${count} secret value(s).`,
           structured: {
-            file: await exportFile(family, item, reader, call.environment, context, shownItem),
-            warnings: [`${shown} secret literal(s) are shown: do not repeat them or write them anywhere the user did not ask for.`],
+            file: { ...(await exportFile(family, item, reader, call.environment, context, item)), secretsIncluded: true },
+            warnings: [`${count} secret value(s) are shown: do not repeat them or write them anywhere the user did not ask for.`],
           },
+          strictAudit: true,
         };
       }
       const warnings = scriptWarnings(item);
@@ -236,8 +255,9 @@ export const planServiceAutomation = defineTool({
     'what HelloID has; a list that is given replaces the list, but groups of products and ' +
     'delegated forms are only added (with removeGroups also removed; the plan lists each one). "***" keeps the value in HelloID. Items are ' +
     'matched by ID, else by name (products by code, variables by name); references by ID, else by the names in "references". New products ' +
-    'and delegated forms are made disabled. Refused: native data sources, changes of disabled tasks, tasks with secret variables (the public API ' +
-    'would store them in plain text), another product code or approval workflow, ' +
+    'and delegated forms are made disabled. A product\'s approval workflow is set when a product here uses it (by ID, else name) or the file ' +
+    'is of this same environment; otherwise a new product gets the default one and a product here keeps its own. Refused: native data sources, changes of disabled tasks, tasks with secret variables (the public API ' +
+    'would store them in plain text), another product code, ' +
     'references that are not there. Returns per item the changes and a plan ID for helloid_apply_service_automation (valid 30 minutes, ' +
     'this MCP session only). Needs mode "plan" or "write", the area\'s allowRead flag and the public API key (no login).',
   access: 'plan',

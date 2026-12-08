@@ -88,3 +88,8 @@ Extend the userscript, Export-HelloID.ps1 and helloid-mcp from Provisioning-only
 - It found bugs, fixed in 2026-11-30.4 (see CHANGELOG; contracts in ui_write_contracts.md). 2026-11-30.4 is NOT yet tested in the browser. To test: PowerShell script, categories with translations, group names, form and application categories, a new product with groups and more fields (groups in the create call are not proven), Provisioning export and re-import, the menu's full export.
 - Owner on the MCP choices: agreed with the recommendations, but Claude must be able to request unmasked secrets explicitly. Being built for secret literals in scripts only; whether it also holds for other secrets ("never to Claude" before) is asked.
 - Still refused for products: segregation, old-style actions, a form, variables of actions.
+
+## Live retest 2026-12-08 (userscript 2026-12-08.1, Training)
+
+All fixes of 2026-11-30.4 proven: group names in exports (directory sources), category translations exported, delegated form category and application category created, PowerShell script created, exported with its script and re-imported as unchanged, product created with group, time limit (86400 s), maxCount, action agent pool, SKU stored in capitals, visibility Disabled; no "differs after saving" notes. All zz objects deleted, counts as before.
+Owner decisions: MCP may show secrets unmasked on an explicit per-call request, only for environments with the setting allowUnmaskedSecrets (being built); audit log stays local (audit.dir, default %LOCALAPPDATA%\helloid-mcp\audit), unmasked answers fail closed when the audit line can't be written.

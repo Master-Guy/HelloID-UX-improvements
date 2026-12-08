@@ -8,7 +8,7 @@ import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/proto
 import { z } from 'zod';
 import type { AuditChange, AuditResult } from '../audit.ts';
 import type { Area, EnvironmentConfig } from '../config.ts';
-import type { HelloIdClient } from '../helloid/client.ts';
+import { type HelloIdClient, redactTokens } from '../helloid/client.ts';
 import { Exporter, GatewayReader } from '../helloid/exports.ts';
 import type { EnvironmentSession } from '../helloid/session.ts';
 import { errorMessage } from '../log.ts';
@@ -43,6 +43,8 @@ export interface ToolOutcome<Out> {
   structured?: Out;
   /** More content after the summary (e.g. a resource link). */
   content?: CallToolResult['content'];
+  /** The answer is only given when its audit line is written (unmasked secrets); otherwise the call is refused. */
+  strictAudit?: boolean;
 }
 
 type Shape = z.ZodRawShape;
@@ -200,6 +202,28 @@ export class UnknownEnvironmentError extends Error {
 
 type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
+/** The console line of a tool call, as config.json console asks (its summary is that of the audit: never a secret). */
+function logCall(context: AppContext, tool: ToolDefinition<any, any, any>, environment: string | null, result: AuditResult, summary: string, changes: AuditChange[], ms: number): void {
+  // (an environment's own settings over the general ones)
+  const own = environment !== null ? context.config.environments[environment]?.console : undefined;
+  const wanted = { ...context.config.console, ...own };
+  const writes = tool.annotations?.readOnlyHint === false;
+  const show = result === 'refused' ? wanted.refusals : result === 'error' ? wanted.errors : writes ? wanted.changes : wanted.reads;
+  if (!show) return;
+  const short = (text: string, max: number) => {
+    const line = redactTokens(text).replace(/\s+/g, ' ').trim();
+    return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  };
+  const what = result === 'refused' ? 'REFUSED' : result === 'error' ? 'FAILED' : writes ? 'CHANGED' : tool.name.startsWith('helloid_plan_') ? 'PLAN' : 'read';
+  // (the summary without a "Refused:" of its own; items that the summary does not name yet)
+  const text = result === 'refused' ? summary.replace(/^Refused:\s*/, '') : summary;
+  const unnamed = changes.map((c) => c.item).filter((item) => !text.includes(item));
+  const items = unnamed.length ? ` ${short(`Items: ${unnamed.join('; ')}`, 500)}` : '';
+  const line = `${what} ${tool.name}${environment ? ` (${environment})` : ''} ${(ms / 1000).toFixed(1)}s: ${short(text, 300)}${items}`;
+  if (result === 'ok') context.logger.info(line);
+  else context.logger.warn(line);
+}
+
 /** Registers one tool on an MCP server, wrapped with the environment lookup, mode check and audit. */
 export function register(server: McpServer, context: AppContext, tool: ToolDefinition<any, any, any>): void {
   const inputShape: Shape = tool.environment ? { environment: environmentArgument, ...tool.input } : tool.input;
@@ -211,6 +235,8 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
     let result: AuditResult = 'ok';
     let summary: string;
     let response: CallToolResult;
+    let strict = false;
+    const started = Date.now();
 
     try {
       let environment: ResolvedEnvironment | undefined;
@@ -245,18 +271,17 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
       };
       const outcome = await tool.handler(call as never, context);
       summary = outcome.summary;
+      strict = outcome.strictAudit === true;
       response = { content: [{ type: 'text', text: outcome.summary }, ...(outcome.content ?? [])] };
       if (tool.output) response.structuredContent = (outcome.structured ?? {}) as Record<string, unknown>;
     } catch (error) {
       summary = errorMessage(error);
       result = error instanceof RefusedError ? 'refused' : 'error';
-      if (result === 'error' && !(error instanceof UnknownEnvironmentError)) {
-        context.logger.warn(`${tool.name}${environmentName ? ` (${environmentName})` : ''}: ${summary}`);
-      }
       response = errorResult(summary);
     }
 
-    await context.audit.write({
+    logCall(context, tool, environmentName, result, summary, changes, Date.now() - started);
+    const entry = {
       sessionId: sessionId ?? null,
       environment: environmentName,
       tool: tool.name,
@@ -264,7 +289,14 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
       result,
       summary,
       ...(changes.length > 0 ? { changes } : {}),
-    });
+    };
+    try {
+      await context.audit.write(entry, { strict });
+    } catch (error) {
+      // Fail closed: what may only be shown when it is in the audit log is not shown
+      context.logger.error(`${tool.name}: the audit line could not be written: ${errorMessage(error)}`);
+      return errorResult('Refused: the audit log could not be written, so this answer (it has unmasked secrets) is not given. Check audit.dir in config.json.');
+    }
     return response;
   };
 

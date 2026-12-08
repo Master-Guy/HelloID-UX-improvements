@@ -7,6 +7,7 @@
     "closeAfterLogin": true
   },
   "audit": { "dir": "%LOCALAPPDATA%\\helloid-mcp\\audit" },
+  "console": { "changes": true, "refusals": true, "errors": true, "reads": false, "sessions": true },
   "safety": { "readOnly": false },
   "environments": {
     "training": {
@@ -22,6 +23,7 @@
       "allowEnforce": false,
       "allowDryRun": false,
       "allowExportSecrets": false,
+      "allowUnmaskedSecrets": false,
       "allowReadAutomation": false,
       "allowWriteAutomation": false,
       "allowReadDelegatedForms": false,

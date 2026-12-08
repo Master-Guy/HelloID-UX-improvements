@@ -50,6 +50,8 @@ function messageIn(text: string): string {
 /** The public API, for one call. */
 export class PublicApi {
   readonly environment: string;
+  /** The portal's address (config.json baseUrl). */
+  readonly baseUrl: string;
   /** The credentials, in every form they can have in a text: never to be shown. */
   readonly hidden: readonly string[];
   private readonly base: string;
@@ -63,6 +65,7 @@ export class PublicApi {
       throw new RefusedError(`Refused: environments.${environment}.api (the key and secret of the public API) is not set in config.json.`);
     }
     this.environment = environment;
+    this.baseUrl = config.baseUrl;
     this.base = config.baseUrl + API_PATH;
     const { key, secret } = config.api;
     const encoded = Buffer.from(`${key}:${secret}`, 'utf8').toString('base64');

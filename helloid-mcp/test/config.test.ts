@@ -50,6 +50,7 @@ describe('config', () => {
     assert.equal(training.allowDelete, false);
     assert.equal(training.allowRevokingRuleDelete, false);
     assert.equal(training.allowExportSecrets, false);
+    assert.equal(training.allowUnmaskedSecrets, false);
     assert.equal(training.gatewayUrl, null);
   });
 
@@ -148,6 +149,7 @@ describe('config', () => {
       auth: { bearerToken: 'x'.repeat(32) },
       chrome: { executablePath: 'C:\\chrome.exe', profileDir: 'C:\\profile', closeAfterLogin: true },
       audit: { dir: 'C:\\audit' },
+      console: { changes: true, refusals: true, errors: true, reads: false, sessions: true },
       safety: { readOnly: false },
       environments: {
         t: {
@@ -163,6 +165,7 @@ describe('config', () => {
           allowEnforce: true,
           allowDryRun: true,
           allowExportSecrets: true,
+          allowUnmaskedSecrets: true,
           allowReadAutomation: true,
           allowWriteAutomation: true,
           allowReadDelegatedForms: true,
@@ -173,6 +176,8 @@ describe('config', () => {
           allowWriteSelfService: true,
           api: { key: 'fake-key', secret: 'fake-secret' },
           login: { provider: 'Local', username: 'someone@fake.example.test' },
+          audit: { dir: 'C:/audit-t' },
+          console: { changes: false, refusals: true, errors: true, reads: true },
         },
       },
     };
@@ -191,6 +196,8 @@ describe('config', () => {
       [{ environments: { t: { ...environment, allowDelte: 'hidden' } } }, 'environments.t.allowDelte'],
       [{ environments: { t: { ...environment, api: { key: 'hidden', secret: 'hidden', user: 'hidden' } } } }, 'environments.t.api.user'],
       [{ environments: { t: { ...environment, login: { user: 'hidden' } } } }, 'environments.t.login.user'],
+      [{ environments: { t: { ...environment, console: { session: true } } } }, 'environments.t.console.session'],
+      [{ environments: { t: { ...environment, audit: { folder: 'hidden' } } } }, 'environments.t.audit.folder'],
     ];
     for (const [overrides, key] of cases) {
       const message = refusal(valid(overrides));

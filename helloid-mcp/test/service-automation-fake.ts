@@ -16,7 +16,7 @@ export const ID = {
   category: G(21), form: G(22), taskOfForm: G(23),
   staticSource: G(31), psSource: G(32), nativeSource: G(33),
   dynamic: G(41), dynamicVersion: G(42),
-  productCategory: G(51), product: G(52), action: G(53), workflow: G(54), otherCategory: G(55),
+  productCategory: G(51), product: G(52), action: G(53), workflow: G(54), otherCategory: G(55), otherWorkflow: G(56),
   users: G(61), admins: G(62), pool: G(71),
 } as const;
 
@@ -196,6 +196,10 @@ export function startFakeApi(): FakeApi {
       if (!body.code) return bad('code can not be empty or missing when updating');
       const current = d.products.find((p: Any) => p.productId === body.productId);
       if (current && current.code !== body.code) return bad("Changing an existing product's code (SKU) is not supported");
+      // (HelloID has two workflows; only the first is used by a product)
+      const workflows: Record<string, string> = { [ID.workflow]: 'Default', [ID.otherWorkflow]: 'Manager' };
+      if (body.approvalWorkflow && !workflows[body.approvalWorkflow.id]) return bad(`Approval workflow with id '${body.approvalWorkflow.id}' could not be found`);
+      if (body.approvalWorkflow) body.approvalWorkflow = { id: body.approvalWorkflow.id, name: workflows[body.approvalWorkflow.id] };
       const states = Object.fromEntries(['onRequest', 'onApprove', 'onDeny', 'onReturn', 'onWithdrawn'].map((s) => [s, (body[s] ?? []).map((t: Any) => ({ id: newGuid(), ...t }))]));
       const shape = (c: Any, b: Any) => ({
         ...c, ...b, ...states, accessGroups: c.accessGroups ?? [], actions: b.actions ?? [],
@@ -214,6 +218,22 @@ export function startFakeApi(): FakeApi {
       const product = d.products.find((p: Any) => p.productId === link[2]);
       product.accessGroups = product.accessGroups.filter((g: Any) => g.id !== link[1]);
       return new Response('', { status: 200 });
+    }
+    // Deletes: by GUID, a variable by name
+    if (method === 'DELETE') {
+      const tables: Array<[string, string, string]> = [
+        ['/automation/variable', 'variables', 'name'], ['/automationtasks/powershell', 'tasks', 'automationTaskGuid'], ['/delegatedformcategories', 'delegatedCategories', 'delegatedFormCategoryGuid'],
+        ['/delegatedforms', 'delegatedForms', 'delegatedFormGUID'], ['/datasource', 'dataSources', 'dataSourceGUID'], ['/forms', 'forms', 'formOriginalGUID'],
+        ['/selfservice/categories', 'productCategories', 'selfServiceCategoryGUID'], ['/products', 'products', 'productId'],
+      ];
+      for (const [prefix, table, key] of tables) {
+        const id = one(prefix);
+        if (id === null || id.includes('/')) continue;
+        const index = d[table].findIndex((row: Any) => row[key] === id);
+        if (index < 0) return bad('not found', 404);
+        d[table].splice(index, 1);
+        return new Response('', { status: 200 });
+      }
     }
     if (all === 'GET /groups') return json(paged(d.groups, url));
     if (all === 'GET /agentpools') return json(d.agentPools);

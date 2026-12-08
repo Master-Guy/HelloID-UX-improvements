@@ -84,6 +84,7 @@ const environmentSchema = z.strictObject({
   allowDryRun: z.boolean().default(false),
   /** Reserved: plain-text secrets in an export written to a local file. No tool uses it yet. */
   allowExportSecrets: z.boolean().default(false),
+  allowUnmaskedSecrets: z.boolean().default(false),
   allowReadAutomation: z.boolean().default(false),
   allowWriteAutomation: z.boolean().default(false),
   allowReadDelegatedForms: z.boolean().default(false),
@@ -94,6 +95,13 @@ const environmentSchema = z.strictObject({
   allowWriteSelfService: z.boolean().default(false),
   api: apiSchema.optional(),
   login: loginSchema.optional(),
+  /** This environment's audit folder, instead of audit.dir. */
+  audit: z.strictObject({ dir: z.string().min(1) }).optional(),
+  /** This environment's console settings, over those of console. */
+  console: z
+    .strictObject({ changes: z.boolean(), refusals: z.boolean(), errors: z.boolean(), reads: z.boolean() })
+    .partial()
+    .optional(),
 }).refine((environment) => !environment.api || environment.baseUrl.startsWith('https:'), { path: ['baseUrl'], message: 'must be https when api is set' });
 
 const configSchema = z.strictObject({
@@ -122,6 +130,21 @@ const configSchema = z.strictObject({
       dir: z.string().min(1).default(DEFAULT_AUDIT_DIR),
     })
     .default({ dir: DEFAULT_AUDIT_DIR }),
+  /** What the server writes to its console (stderr), one short line per item; never a secret. */
+  console: z
+    .strictObject({
+      /** Tool calls that changed HelloID (apply, delete, ...): the outcome and the items changed. */
+      changes: z.boolean().default(true),
+      /** Tool calls that were refused (mode, flags, safety checks), with the reason. */
+      refusals: z.boolean().default(true),
+      /** Tool calls that failed. */
+      errors: z.boolean().default(true),
+      /** Tool calls that only read or plan, with their summary. */
+      reads: z.boolean().default(false),
+      /** MCP sessions that start and close. */
+      sessions: z.boolean().default(true),
+    })
+    .default({ changes: true, refusals: true, errors: true, reads: false, sessions: true }),
   safety: z
     .strictObject({
       readOnly: z.boolean().default(false),
@@ -169,6 +192,9 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env):
   config.chrome.executablePath = expandVars(config.chrome.executablePath, 'chrome.executablePath', env);
   config.chrome.profileDir = expandVars(config.chrome.profileDir, 'chrome.profileDir', env);
   config.audit.dir = expandVars(config.audit.dir, 'audit.dir', env);
+  for (const [name, environment] of Object.entries(config.environments)) {
+    if (environment.audit) environment.audit.dir = expandVars(environment.audit.dir, `environments.${name}.audit.dir`, env);
+  }
   return config;
 }
 

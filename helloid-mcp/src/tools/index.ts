@@ -20,6 +20,7 @@ import { reportTools } from './reports.ts';
 import { rulePublishTools } from './rule-publish.ts';
 import { ruleTools } from './rules.ts';
 import { serviceAutomationTools } from './service-automation.ts';
+import { serviceAutomationDeleteTools } from './service-automation-delete.ts';
 import { sessionTools } from './session.ts';
 import { settingTools } from './settings.ts';
 import { systemTools } from './systems.ts';
@@ -44,6 +45,7 @@ export const TOOL_GROUPS: ReadonlyArray<ToolGroup> = [
   compareTools,
   dryRunTools,
   serviceAutomationTools,
+  serviceAutomationDeleteTools,
 ];
 
 /** Registers every tool of every group on an MCP server. */

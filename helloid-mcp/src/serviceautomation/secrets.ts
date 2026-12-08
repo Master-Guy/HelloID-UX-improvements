@@ -141,27 +141,19 @@ function maskedTexts(value: unknown, masked: unknown): string[] {
   return isPlainObject(value) && isPlainObject(masked) ? Object.entries(value).flatMap(([key, inner]) => maskedTexts(inner, masked[key])) : [];
 }
 
-/**
- * An item with the secret literals in its scripts shown, and every other secret masked as maskItem
- * does. Still masked in a script: a Basic or Bearer authorization, a token (JWT), and a literal with
- * one of `hidden` (the API credentials) or a value that is masked elsewhere in the item in it.
- */
-export function showScriptLiterals<T>(item: T, hidden: string[]): { item: T; shown: number; kept: number } {
-  const never = [...hidden, ...maskedTexts(item, maskItem(item))].filter((text) => text.trim().length >= 3);
-  const isKept = (l: Literal) =>
-    l.authorization || /^(?:Basic|Bearer)\s/i.test(l.text) || /eyJ[\w-]+\.[\w-]+/.test(l.text) || never.some((text) => l.text.includes(text) || text === l.text);
-  let shown = 0;
-  let kept = 0;
-  const script = (text: string) =>
-    replaceLiterals(text, literals(text), (l) => {
-      if (isKept(l)) {
-        kept++;
-        return SECRET_MASK;
-      }
-      shown++;
-      return l.text;
-    });
-  return { item: maskMore(maskListItem(item), script) as T, shown, kept };
+/** The number of secret values of an item: what is masked whole, and the literals in its scripts. */
+export const secretCount = (item: unknown): number =>
+  secretsOf(item).length + scriptsIn(item).reduce((n, { script }) => n + literals(script).length, 0);
+
+/** Whether one of the server's own credentials (`hidden`, at least 8 characters) is in a text of an item. */
+export function hasCredential(item: unknown, hidden: readonly string[]): boolean {
+  const never = hidden.filter((text) => text.length >= 8);
+  const look = (value: unknown): boolean => {
+    if (typeof value === 'string') return never.some((credential) => value.includes(credential));
+    if (Array.isArray(value)) return value.some(look);
+    return isPlainObject(value) && Object.entries(value).some(([key, inner]) => never.some((credential) => key.includes(credential)) || look(inner));
+  };
+  return look(item);
 }
 
 /** Which values of an item are masked whole (for its export file). */

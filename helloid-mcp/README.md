@@ -71,7 +71,7 @@ These need `api` in `config.json` and the flags of their area, but no login and 
 | `helloid_plan_service_automation` | Compares export files (also of `Export-HelloID.ps1`) with HelloID; writes nothing; gives a plan ID | mode `plan` + the area's `allowRead` flag |
 | `helloid_apply_service_automation` | Runs such a plan: **writes to HelloID** | mode `write` + the area's `allowRead` and `allowWrite` flags |
 
-Nothing is deleted or run. A get gives the same file as `Export-HelloID.ps1` writes per item; change it (or leave out the keys that don't change) and give it to the plan. `***` keeps the value HelloID has; secret literals in scripts are masked too (a scan: it can miss some), and a masked literal that can't be restored is refused. New products and delegated forms are made disabled. Groups of products and delegated forms are only added; `removeGroups: true` in the plan call also removes those that are not in the file, and the plan lists each one. The get tools of tasks, delegated forms, data sources and products can show the secret literals in the scripts of one item (`unmaskScriptLiterals`, only when you ask for it; each use is in the audit log); every other secret stays masked. Tasks with secret variables are not written: the public API would store them as plain text. The rules are in [docs/DESIGN.md](docs/DESIGN.md), Service Automation.
+Nothing is run. Deleting one item is `helloid_plan_service_automation_delete` + `helloid_apply_service_automation_delete` (see Deletes below; also needs the area's `allowWrite` flag). A get gives the same file as `Export-HelloID.ps1` writes per item; change it (or leave out the keys that don't change) and give it to the plan. `***` keeps the value HelloID has; secret literals in scripts are masked too (a scan: it can miss some), and a masked literal that can't be restored is refused. New products and delegated forms are made disabled. A product's approval workflow is set when a product in the target uses that workflow (matched by ID, else by name) or the file is of the same environment; otherwise a new product gets HelloID's default workflow and an existing one keeps its own (the plan says so). Groups of products and delegated forms are only added; `removeGroups: true` in the plan call also removes those that are not in the file, and the plan lists each one. With `allowUnmaskedSecrets` for the environment, a get tool can show all secrets of one item (`unmaskSecrets`, only when you ask for it); each use is in the audit log, written before the answer. Tasks with secret variables are not written: the public API would store them as plain text. The rules are in [docs/DESIGN.md](docs/DESIGN.md), Service Automation.
 
 ### Modes and codes
 
@@ -185,13 +185,20 @@ The rest of the file:
 | `chrome.profileDir` | The Chrome profile the server uses for all environments. Default `%LOCALAPPDATA%\helloid-mcp\chrome-profile`. |
 | `chrome.closeAfterLogin` | Close Chrome after a successful login. Default `true`. The session stays in the server; `helloid_browser_show` or a new login opens Chrome again. Chrome stays open while a login to another environment is still waiting. |
 | `audit.dir` | The audit log folder. Default `%LOCALAPPDATA%\helloid-mcp\audit`. |
+| `console.changes` | A line in the server's console for every tool call that changed HelloID (apply, delete, ...): the tool, environment, duration, its summary and the items changed. Default `true`. |
+| `console.refusals` | A line for every refused call (mode, flags, safety checks), with the reason. Default `true`. |
+| `console.errors` | A line for every call that failed. Default `true`. |
+| `console.reads` | A line for every call that only reads or plans. Default `false`. |
+| `console.sessions` | A line when an MCP session starts or closes. Default `true`. |
+| `environments.<name>.audit.dir` | Optional: this environment's own audit log folder, instead of `audit.dir`. Calls without an environment (such as `helloid_list_environments`) stay in `audit.dir`. |
+| `environments.<name>.console` | Optional: `changes`, `refusals`, `errors` and `reads` for this environment's calls, over the general `console` settings (leave out what stays the same). |
 | `safety.readOnly` | `true` makes every environment `read`, whatever its own mode. `allowEvaluate` and `allowDryRun` still work (they need no mode): set them `false` to stop those. |
 | `environments.<name>` | One entry per HelloID environment. The name (letters, digits, `-`, `_`) is what you and Claude use in every tool call. |
 | `.baseUrl` | The portal, e.g. `https://customer.helloid.com` (host only, no path). |
 | `.gatewayUrl` | The provisioning gateway. Leave it `null`: the server finds it after the login. An environment without Provisioning has none: the login works, and the Provisioning tools are refused. Only set it when the environment has Provisioning and it was not found (the browser DevTools show it in the requests of the Target systems page). |
 | `.mode` | `read` (read tools only), `plan` (read + plan), `write` (read + plan + apply). |
 | `.allowEvaluate` | Rule evaluation and the persons preview (they change nothing). Default `true`. |
-| `.allowDelete` | The delete tools; only with mode `write`. Default `false`. |
+| `.allowDelete` | The delete tools (Provisioning, and Service Automation with the area's `allowWrite` flag too); only with mode `write`. Default `false`. |
 | `.allowRevokingRuleDelete` | Deleting a published business rule with "revoke entitlements". Default `false`. |
 | `.allowRevokingRulePublish` | Publishing a business rule with `removedEntitlements: "revoke"` (entitlements taken away from persons that lose them). Default `false`. |
 | `.allowRetryActions` | Retrying failed entitlement actions; only with mode `write`. Default `false`. |
@@ -199,6 +206,7 @@ The rest of the file:
 | `.allowEnforce` | Enforcement (the plan also needs `allowEvaluate`); only with mode `write`. Default `false`. |
 | `.allowDryRun` | HelloID's dry runs of target system scripts (`helloid_dryrun_*`): the real script runs against the real target system with DryRun on, so only scripts the DryRun check finds nothing in are sent. Any mode. Default `false`. |
 | `.allowExportSecrets` | Reserved, does nothing yet: plain-text secrets in an export to a local file, which the server does not have. Secrets are never returned to Claude and never in the audit log, whatever this says. Default `false`. |
+| `.allowUnmaskedSecrets` | Lets Claude show the secrets of one Service Automation item unmasked, when you ask for it (`unmaskSecrets` on a `helloid_get_*` tool). Each use is written to the audit log first (`audit.dir`, default `%LOCALAPPDATA%\helloid-mcp\audit`, a JSONL file per day): which item, never the values; if that line can't be written, nothing is shown. The server's own credentials (API key and secret, bearer token, session) are never shown: an item that contains one is not shown at all. Default `false`. |
 | `.allowReadAutomation`, `.allowWriteAutomation`, `.allowReadDelegatedForms`, `.allowWriteDelegatedForms`, `.allowReadDynamicForms`, `.allowWriteDynamicForms`, `.allowReadSelfService`, `.allowWriteSelfService` | Service Automation per area. Writing also needs mode `write` and the read flag. Default `false`. |
 | `.api.key`, `.api.secret` | Optional: the key and secret of HelloID's public API, for Service Automation. Only sent to `baseUrl` (which must be https); never returned, logged or audited. Leave `api` out when you don't use it. |
 | `.login` | Optional: how the login starts. Leave it out to choose the identity provider on HelloID's sign-in page yourself. |

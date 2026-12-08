@@ -17,6 +17,8 @@ export interface InputItem {
   item: Any;
   /** The names of what it refers to, by kind and GUID. */
   names: Map<string, string>;
+  /** The portal the file was exported from (its exportedFrom), when it says so. */
+  exportedFrom?: string | undefined;
 }
 
 export interface PlanEntry {
@@ -99,10 +101,10 @@ async function workOf(reader: ItemReader, input: InputItem, planned: Planned | n
     delete given[key];
   }
   // What belongs to its own environment: an item of another environment keeps what it has here
-  for (const key of ['approvalWorkflow', 'actions', 'objectGuid']) {
+  for (const key of ['actions', 'objectGuid']) {
     if (!family.fixed.includes(key) || !(key in given) || sameItem) continue;
-    const filled = key === 'actions' ? list(given.actions).length > 0 : key === 'approvalWorkflow' ? given[key] !== null : guidOf(given[key]) !== null;
-    if (filled) notes.push(raw ? `keeps its own ${key}` : key === 'actions' ? 'its legacy actions are not made' : key === 'approvalWorkflow' ? "gets HelloID's default approval workflow (workflows are not in the public API)" : `"${key}" is not imported`);
+    const filled = key === 'actions' ? list(given.actions).length > 0 : guidOf(given[key]) !== null;
+    if (filled) notes.push(raw ? `keeps its own ${key}` : key === 'actions' ? 'its legacy actions are not made' : `"${key}" is not imported`);
     delete given[key];
   }
   checkBefore(kind, given, raw);
@@ -114,7 +116,6 @@ async function workOf(reader: ItemReader, input: InputItem, planned: Planned | n
   // What cannot change
   for (const key of family.fixed) {
     if (!(key in given) || !raw || same(restored[key], raw[key])) continue;
-    if (key === 'approvalWorkflow' && guidOf(restored[key]?.id) === guidOf(raw[key]?.id)) continue;
     if (key === 'secret' && !restored[key] === !raw[key]) continue;
     if (key === 'code' && String(restored[key]).toLowerCase() === String(raw[key]).toLowerCase()) continue;
     throw new Skip(`"${key}" of a ${family.label} cannot be changed`);
@@ -295,6 +296,49 @@ function groupLines({ groups, groupNames }: Work): string[] {
   ];
 }
 
+const hostOf = (url: unknown) => {
+  try {
+    return typeof url === 'string' ? new URL(url).host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The GUID here of a product's approval workflow (undefined: none is set, so a new product gets
+ * HelloID's default and a product here keeps its own). Known are the workflows that products here
+ * use, by GUID or else by name; a GUID from this same environment is also sent as it is (HelloID
+ * refuses a GUID it does not have).
+ */
+async function workflowOf(context: Context, value: unknown): Promise<string | undefined> {
+  const { raw, input, notes, reader } = context;
+  const guid = guidOf((value as Any)?.id ?? value);
+  if (!guid) return undefined;
+  if (guid === guidOf(raw?.approvalWorkflow?.id)) return guid;
+  const given = (value as Any)?.name;
+  const name = typeof given === 'string' && given ? given : input.names.get(`approvalWorkflow:${guid}`);
+  const label = name === undefined ? `with ID '${guid}'` : `"${name}"`;
+  const known = await reader.approvalWorkflows();
+  if (known.has(guid)) return guid;
+  if (name !== undefined) {
+    const named = [...known].filter(([, n]) => n?.trim().toLowerCase() === name.trim().toLowerCase());
+    if (named.length > 1) throw new Skip(`several approval workflows here are named "${name}"`);
+    if (named.length === 1) return named[0]![0];
+  }
+  const sameItem = raw !== undefined && raw !== null && guidOf(input.item.productId) === guidOf(raw.productId);
+  const here = hostOf(reader.api.baseUrl);
+  if (sameItem || (here !== null && hostOf(input.exportedFrom) === here)) {
+    notes.push(`the approval workflow ${label} is used by no other product here: HelloID checks its ID when it is written`);
+    return guid;
+  }
+  notes.push(
+    raw
+      ? `keeps its own approval workflow: ${label} is not found here (only the workflows that products use are known): set it in HelloID`
+      : `gets HelloID's default approval workflow: ${label} is not found here (only the workflows that products use are known): set it in HelloID`,
+  );
+  return undefined;
+}
+
 /** The given keys in the form they are compared and sent in: references mapped to HelloID's GUIDs. */
 async function normalize(kind: Kind, given: Any, context: Context): Promise<Any> {
   const own: Any = { ...given };
@@ -348,6 +392,11 @@ async function normalize(kind: Kind, given: Any, context: Context): Promise<Any>
       if ('accessGroups' in own) own.accessGroups = await mergeGroups(context, own.accessGroups);
       if ('resourceOwnerGroup' in own) own.resourceOwnerGroup = await guidOrNull(context, 'group', own.resourceOwnerGroup?.id);
       if ('agentPool' in own) own.agentPool = await guidOrNull(context, 'agentPool', own.agentPool?.id);
+      if ('approvalWorkflow' in own) {
+        const guid = await workflowOf(context, own.approvalWorkflow);
+        if (guid === undefined) delete own.approvalWorkflow;
+        else own.approvalWorkflow = guid;
+      }
       if ('dynamicForm' in own) {
         const id = own.dynamicForm?.id;
         if (guidOf(id) === null) own.dynamicForm = null;
@@ -454,7 +503,7 @@ export async function planItems(reader: ItemReader, inputs: InputItem[], signal:
       seen.set(key, input.label);
       if (!work.changed.length) {
         entry.status = 'same';
-        entry.details.push(...groupLines(work));
+        entry.details.push(...groupLines(work), ...work.notes.map((n) => `note: ${n}`));
       } else {
         entry.status = work.notes.length ? 'note' : 'todo';
         const shown = work.changed.filter((k) => k !== 'accessGroups' || !work.groups);
@@ -646,8 +695,9 @@ export function classify(files: Array<{ name: string; content: unknown }>, area:
       const key = `dynamicForm:${guidOf(item.dynamicForm.id)}`;
       if (!names.has(key)) names.set(key, item.dynamicForm.name);
     }
-    inputs.push({ label, kind, item, names });
+    inputs.push({ label, kind, item, names, exportedFrom: typeof (data as Any).exportedFrom === 'string' ? (data as Any).exportedFrom : outer });
   };
+  let outer: string | undefined;
   for (const file of files) {
     let data: Any = file.content;
     if (typeof data === 'string') {
@@ -658,6 +708,7 @@ export function classify(files: Array<{ name: string; content: unknown }>, area:
         continue;
       }
     }
+    outer = typeof data?.exportedFrom === 'string' ? data.exportedFrom : undefined;
     if (data?.contents === 'backups' && Array.isArray(data.files)) (data.files as Any[]).forEach((part, i) => add(`${file.name} (${i + 1}${typeof part?.name === 'string' ? `: ${part.name}` : ''})`, part));
     else add(file.name, data);
   }

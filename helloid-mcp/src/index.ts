@@ -81,7 +81,11 @@ export function createContext(config: Config, options: ServerOptions = {}): AppC
     browser,
     plans: new PlanStore({ now }),
     locks: new EnvironmentLocks(),
-    audit: options.audit ?? new AuditLog(config.audit.dir, { now, logger }),
+    audit: options.audit ?? new AuditLog(config.audit.dir, {
+        now,
+        logger,
+        environmentDirs: new Map(Object.entries(config.environments).flatMap(([name, environment]) => (environment.audit ? [[name, environment.audit.dir] as [string, string]] : []))),
+      }),
     logger,
     clientFor,
     exports: new ExportStore({ now }),
@@ -182,14 +186,14 @@ export async function startServer(config: Config, options: ServerOptions = {}): 
         onsessioninitialized: (id) => {
           transports.set(id, transport);
           servers.set(id, server);
-          logger.info(`MCP session ${id} started (${transports.size} open).`);
+          if (config.console.sessions) logger.info(`MCP session ${id} started (${transports.size} open).`);
         },
       });
       transport.onclose = () => {
         const id = transport.sessionId;
         if (id && transports.delete(id)) {
           servers.delete(id);
-          logger.info(`MCP session ${id} closed (${transports.size} open).`);
+          if (config.console.sessions) logger.info(`MCP session ${id} closed (${transports.size} open).`);
         }
       };
       await server.connect(transport);

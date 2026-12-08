@@ -84,6 +84,15 @@ describe('audit log', () => {
     });
   });
 
+  it('an environment with its own folder is written there; the others and calls without one in audit.dir', async () => {
+    const log = new AuditLog(join(dir, 'all'), { logger: silentLogger, environmentDirs: new Map([['prod', join(dir, 'prod')]]) });
+    await log.write({ sessionId: null, environment: 'prod', tool: 't', arguments: {}, result: 'ok', summary: 'p' });
+    await log.write({ sessionId: null, environment: 'training', tool: 't', arguments: {}, result: 'ok', summary: 't' });
+    await log.write({ sessionId: null, environment: null, tool: 't', arguments: {}, result: 'ok', summary: 'n' });
+    assert.deepEqual(auditLines(join(dir, 'prod')).map((l) => l.summary), ['p']);
+    assert.deepEqual(auditLines(join(dir, 'all')).map((l) => l.summary), ['t', 'n']);
+  });
+
   it('appends, and masks arguments, summary and changes', async () => {
     const log = new AuditLog(dir, { logger: silentLogger });
     const jwt = makeJwt({ aud: 'helloid.services' });
