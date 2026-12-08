@@ -215,14 +215,15 @@ export class PuppeteerChrome implements ChromeDriver {
 
 export const LOGIN_POLL_MS = 2000;
 export const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
-/** How often the gateway lookup is tried after a login before it fails (one poll apart). */
+/** How often the gateway lookup is tried after a login before the login goes on without it (one poll apart). */
 export const GATEWAY_ATTEMPTS = 5;
 
 export interface LoginResult {
   environment: string;
   /** ISO time until which the token is valid, when the token says. */
   tokenValidUntil: string | undefined;
-  gateway: string;
+  /** Undefined when the portal names no Provisioning gateway. */
+  gateway: string | undefined;
 }
 
 export interface BrowserServiceOptions {
@@ -341,7 +342,8 @@ export class BrowserService {
   /**
    * Opens (or reuses) the tab of the environment, brings the window to the front and waits until
    * the user has logged in: the portal gives a token with the tab's cookies. Then the cookies of
-   * that host, the token and the gateway are kept in memory. One login per environment at a time.
+   * that host, the token and the gateway (when the portal names one: an environment may have no
+   * Provisioning) are kept in memory. One login per environment at a time.
    */
   login(environment: string, options: { signal?: AbortSignal; onProgress?: (elapsedMs: number) => void } = {}) {
     let running = this.logins.get(environment);
@@ -399,7 +401,7 @@ export class BrowserService {
     let gateway: string | undefined;
     let gatewayAttempts = 0;
     let jar = new CookieJar(now);
-    while (!gateway) {
+    while (true) {
       if (this.disconnects !== disconnectsAtStart || !driver.isOpen()) {
         throw new Error(`Chrome was closed before the login to '${environment}' finished. Call helloid_login again.`);
       }
@@ -419,9 +421,16 @@ export class BrowserService {
             gateway = await this.options.clientFor(environment).discoverGateway();
             break;
           } catch (error) {
-            if (!wasLoggedIn) session.forget();
             gatewayAttempts += 1;
-            if (gatewayAttempts >= GATEWAY_ATTEMPTS) throw error;
+            // No Provisioning gateway: logged in without it. The client looks for it again when a
+            // Provisioning tool needs it.
+            if (gatewayAttempts >= GATEWAY_ATTEMPTS) {
+              logger.warn(`Logged in to '${environment}' without a Provisioning gateway: ${errorMessage(error)}`);
+              // (a login that renews a session keeps the gateway it had)
+              gateway = session.gateway;
+              break;
+            }
+            if (!wasLoggedIn) session.forget();
             lastProblem = errorMessage(error);
           }
         } else {
@@ -429,7 +438,6 @@ export class BrowserService {
         }
       } catch (error) {
         if (options.signal?.aborted) throw error;
-        if (gatewayAttempts >= GATEWAY_ATTEMPTS) throw error;
         if (this.disconnects !== disconnectsAtStart || !driver.isOpen()) continue;
         lastProblem = errorMessage(error);
       }

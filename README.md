@@ -50,6 +50,14 @@ On the **Business rules** overview, each rule name gets a copy button on the rig
 
 On the **Logging** tab, the message of each row has a copy button too.
 
+### Last used and last requested
+
+On **Delegated forms**, the list gets a **Last used** column: when each form was last submitted. Opening a form doesn't count.
+
+On the **Products** list of Self service, a **Last requested** column shows when each product was last requested, whatever became of the request: denied, withdrawn and recertification count too.
+
+The dates come from HelloID's activity and request history, and are read again after 5 minutes. "No activity found" and "No requests found" don't mean never: HelloID may have removed older entries. If the history can't be read, the cells stay empty and their tooltip says why. The columns can't be sorted.
+
 ### Export a target system
 
 On the **Target systems** overview, each system has an export button (download icon). It saves one JSON file, named `<system name> - <system ID> - <date>.json`, with:
@@ -60,7 +68,7 @@ On the **Target systems** overview, each system has an export button (download i
 - the business rules that have an entitlement for the system, with their conditions and the entitlements they grant in it;
 - the other target systems that depend on this one, or that use its accounts (`Person.Accounts._<system ID>`) in a mapping or a script.
 
-Secrets are replaced by `***` unless the setting **Target system export: include secrets** is on. The file always lists which values are secrets and whether they have a value.
+Secrets are replaced by `***`, also in lists, unless the setting **Export: include secrets** is on. The file always lists which values are secrets and whether they have a value.
 
 A card shows the progress while the file is collected.
 
@@ -141,13 +149,13 @@ The files work like those of target systems. A notification is saved with the na
 - leaves out the data of target systems the environment doesn't have, and says so;
 - shows what will be new and what will be overwritten, downloads a backup of what it overwrites, and writes after you confirm.
 
-A notification system goes to the one it was exported from, or the one with the same name, or else a new (PowerShell) one is made. Its name, description, icon, on-premises setting, agents, configuration form and values, scripts and templates are imported. Scripts and templates are matched by ID or else by name; the system's own scripts and templates that the file doesn't have stay. Passwords in the configuration and in template values are written as `***` (see the setting **Target system export: include secrets**), and keep the value they have when imported.
+A notification system goes to the one it was exported from, or the one with the same name, or else a new (PowerShell) one is made. Its name, description, icon, on-premises setting, agents, configuration form and values, scripts and templates are imported. Scripts and templates are matched by ID or else by name; the system's own scripts and templates that the file doesn't have stay. Passwords in the configuration and in template values are written as `***` (see the setting **Export: include secrets**), and keep the value they have when imported.
 
 ### Export and import source systems
 
 On **Source systems**, each tile has an export button and a template button (info icon), and **Import** is next to HelloID's **+**.
 
-- **Export:** the system's general settings, configuration form and values, scripts, person and contract mappings, thresholds, agents, and the catalog template it was made from. Secrets are written as `***` unless the setting **Target system export: include secrets** is on.
+- **Export:** the system's general settings, configuration form and values, scripts, person and contract mappings, thresholds, agents, and the catalog template it was made from. Secrets are written as `***` unless the setting **Export: include secrets** is on.
 - **Template:** shows which catalog template the system was made from, its release, and whether the catalog has a newer one. HelloID sets this when the system is made, and it can't be changed afterwards.
 - **Import:** goes to the system it was exported from, or the one with the same name; you can also import the file as a new system. HelloID only makes a source system from a catalog template. The import uses the latest release of the file's template, found by name; if that fails, the catalog ID in the file; and otherwise the latest **Source Template**. The parts of the file then replace what the template brought.
 
@@ -180,6 +188,7 @@ Every page Import button (also those of target systems, source systems, notifica
   Untick them to keep those fields and persons.
 - **Custom events in notifications:** exports name the custom event of a notification, so the import finds it by name in another environment. Import the custom events first; a menu batch does that by itself.
 - **Not importable:** reconciliation exclusions, because HelloID makes those from its reports.
+- **Secrets that were left out (`***`):** they keep the value that is there. If a `***` in a list can't be matched by ID or a unique name, the item is refused; in a new item the value is empty, and the import says so.
 
 #### Overwrite all
 
@@ -206,12 +215,37 @@ A dialog first says what goes in the file. Its **Choose where to save** button o
 
 - **Failures:** an item that can't be read doesn't stop the rest. The closing message lists what is missing, and so does the file (`complete: false`, `couldNotRead`).
 - **Personal data:** the excluded persons are in the file, so keep it safe.
-- **Secrets:** written as `***`, unless the setting **Target system export: include secrets** is on.
+- **Secrets:** written as `***`, unless the setting **Export: include secrets** is on.
 - **Restoring:** **Import HelloID export files…** reads the file again. Choose **Overwrite all** to restore everything at once.
+
+### Service Automation: export and import
+
+**Service Automation: export…** in the Tampermonkey menu writes the objects of Service Automation to one file; you tick what goes in it. The pages of the lists have **Export** and **Import** buttons for their own type, in the bottom right corner. **Import HelloID export files…** reads the files too, also where no page of Provisioning was opened. It is a file of its own, apart from **Export everything**, as it needs other rights in HelloID.
+
+| Type | Export | Import |
+|---|---|---|
+| Variables (of users) | yes | yes; a secret that is `***` keeps its value, and a new one starts empty |
+| Self-service, delegated form and application categories | yes | yes |
+| Dynamic forms | yes | yes; saving makes a new version |
+| Approval workflows | yes | yes; which one is the default stays as it is |
+| PowerShell scripts | yes | yes; new ones start **disabled**; not their Variables tab |
+| Products | yes | yes, found by GUID or code (SKU); new ones get visibility **Disabled**. Their groups become those of the file. Not yet when they have segregation, old-style actions, a form, or an action with variables |
+| Delegated forms | yes | yes; new ones start **disabled** |
+| Data sources, tasks, systems, applications, groups, agent pools | yes | no |
+
+- **Matching:** by GUID, else by name (products: by code). What an object points at (groups, categories, forms, workflows, agent pools, data sources in a form) is found the same way; groups by name and source. If one isn't there, or there are several, the item is refused with the reason.
+- **Never:** nothing is deleted, and nothing is run.
+- **Checking:** what was saved is read again; the overview says what HelloID did not take over.
+- **Secrets:** `***` unless the setting **Export: include secrets** is on. Scripts and forms are text, so a secret in those is always in the file; the export says which scripts may have one. A `***` is never written to HelloID.
+- **Public API files:** files of Service Automation made by `Export-HelloID.ps1` come from HelloID's public API and have another form. They are recognised, and refused.
 
 ### Clone business rules in a new tab
 
 The Clone button of a business rule is a link: Ctrl+click or the middle mouse button makes the copy in a new tab, and opens it there.
+
+### Unmanage from a target system's audit log
+
+On the **Audit Logs** tab of a target system, each person has an Unmanage button (a broken link). It shows what HelloID manages for that person on that system, and after you confirm, HelloID stops managing it, as with Unmanage on the person's Entitlements tab: the account with its access and permissions, or each entitlement when there is no account. Nothing is changed in the system itself. This also works for persons who are no longer in the Persons list, and can't be opened there.
 
 ### Show what is typed in password fields
 
@@ -246,9 +280,9 @@ A second script, which needs this one, moves PowerShell v2 systems for Microsoft
 
 ### Export without a browser (PowerShell)
 
-`Export-HelloID.ps1` exports the configuration of an environment, for automation and backups. It needs PowerShell 7.5 or later. It logs in with a local admin account through `/authentication/admlogin`, which must not have MFA, and uses the portal's own Bearer token.
+`Export-HelloID.ps1` exports the configuration of an environment, for automation and backups. It needs PowerShell 7.5 or later. It logs in with a local admin account through `/authentication/admlogin`, which must not have MFA, and uses the portal's own Bearer token. Service Automation is exported through the public API instead, see below.
 
-You name what to export. Types with names take one or more patterns: `*` for all, `*customer*` for the ones with "customer" in their name, or an exact name. The settings pages are switches. `-All` exports everything; without any of these, the script stops and lists them.
+You name what to export. Types with names take one or more patterns: `*` for all, `*customer*` for the ones with "customer" in their name, or an exact name. The settings pages are switches. `-All` exports everything of Provisioning; without any of these, the script stops and lists them.
 
 ```powershell
 ./Export-HelloID.ps1 -Domain customer.helloid.com -All -OutputFolder D:\Exports
@@ -272,9 +306,38 @@ You name what to export. Types with names take one or more patterns: `*` for all
 | `-ExcludedPersons` | `ExcludedPersons` | The persons excluded from provisioning. This is **personal data**. |
 | `-ReconciliationConfiguration` | `ReconciliationConfiguration` | The schedule, the automatic actions per system, and the exclusions |
 
-Files are named `<name> - <ID> - <date>.json`, or `<name> - <date>.json` for a settings page. IDs that point at systems come with their names, as IDs differ per environment. The files of target systems, source systems, notifications and notification systems are the same as those of the Export buttons. The Import buttons and **Import HelloID export files…** read every type.
+Files are named `<name> - <ID> - <date>.json`, or `<name> - <date>.json` for a settings page. IDs that point at systems come with their names, as IDs differ per environment. The files of target systems, source systems, notifications and notification systems are the same as those of the Export buttons. The Import buttons and **Import HelloID export files…** read every type of Provisioning.
 
-Secrets are written as `***`, unless you add `-IncludeSecrets`. The script finds HelloID's provisioning API server itself; if that fails, give it with `-GatewayUrl`. It lists each file it wrote, warns about an exact name that matches nothing, and ends with exit code 1 when something could not be exported.
+Secrets are written as `***`, also in lists, unless you add `-IncludeSecrets`. The script finds HelloID's provisioning API server itself; if that fails, give it with `-GatewayUrl`. It lists each file it wrote, warns about an exact name that matches nothing, and ends with exit code 1 when something could not be exported.
+
+#### Service Automation
+
+With an API key, the script also exports Service Automation, through HelloID's public API (`https://<Domain>/api/v1`). Give `-ApiCredential`: the API key is the user name and its secret the password. No admin account is needed then, unless you export Provisioning too. The script only reads: it has no way to change or import anything there.
+
+```powershell
+$apiCredential = Get-Credential   # API key and secret
+./Export-HelloID.ps1 -Domain customer.helloid.com -AllServiceAutomation -ApiCredential $apiCredential
+./Export-HelloID.ps1 -Domain customer.helloid.com -DelegatedForms *AD* -DynamicForms * -ApiCredential $apiCredential
+```
+
+| Parameter and subfolder | What a file has |
+|---|---|
+| `-Variables` | One variable of the library |
+| `-DelegatedForms` | One delegated form with its task |
+| `-DelegatedFormCategories` | One category, with its name in each language |
+| `-DynamicForms` | One dynamic form with its fields |
+| `-DataSources` | One data source, with its script or values. Those of HelloID itself are marked as built in. |
+| `-Products` | One product with its actions and groups |
+| `-ProductCategories` | One category |
+| `-AutomationTasks` | One task with its variables, also disabled tasks. |
+| `-Groups` | One group with what it is linked to, without its members and manager |
+| `-AgentPools` | One agent pool, without who made and changed it |
+
+`-AllServiceAutomation` exports all of these. `-All` exports them along with Provisioning if you give `-ApiCredential`, and only Provisioning if you don't. Directory users are never exported.
+
+The files have `"source": "publicApi"`, as the public API has other shapes than the admin pages. The userscript's imports do not read these files. `references` lists what an item points at, by ID and name.
+
+Values are written as `***` when HelloID marks them as a secret or when their name says they are one; `secrets` lists them. Scripts are exported as they are. The script warns about lines that look like they have a secret in them, by name and line number only, and lists them in `possibleSecrets`. It can't find all of them, so check scripts before you share a file.
 
 ### Settings
 

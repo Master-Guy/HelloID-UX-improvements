@@ -40,6 +40,8 @@ export interface ServerOptions {
   loginTimeoutMs?: number;
   /** Time between polls while waiting for an evaluation run (default 5 seconds). */
   evaluationPollMs?: number;
+  /** The wait before a GET to the public API is tried again (default 1 second). */
+  apiRetryMs?: number;
   toolGroups?: ReadonlyArray<ToolGroup>;
 }
 
@@ -86,6 +88,7 @@ export function createContext(config: Config, options: ServerOptions = {}): AppC
     exportedBy: `${SERVER_NAME} ${SERVER_VERSION}`,
     evaluationPollMs: options.evaluationPollMs ?? 5000,
     now,
+    api: { fetch: options.fetch, retryMs: options.apiRetryMs },
   };
 }
 

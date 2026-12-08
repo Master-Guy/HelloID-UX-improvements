@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         HelloID UX improvements
-// @version      2026-11-20.1
+// @version      2026-12-08.1
 // @description  Adds custom improvements to the HelloID admin and provisioning interfaces
 // @updateURL    https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
 // @downloadURL  https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
@@ -48,8 +48,8 @@
         // Copy buttons: how long the check/cross is shown after copying
         copyFeedbackMs: 1000,
 
-        // Target system export: also write the values of password fields
-        // to the file. Off: those values are replaced by "***".
+        // Exports: also write secrets (password fields and such) to the
+        // file. Off: they are replaced by "***".
         exportSecrets: false,
 
         // Target system from GitHub: a GitHub token (no scopes needed) for
@@ -187,9 +187,10 @@
         },
         {
             path: 'exportSecrets',
-            label: 'Target system export: include secrets',
-            description: 'Whether the export of a target system also contains the values of its password fields ' +
-                         '(e.g. an app secret). With "no", those values are replaced by "***". ' +
+            label: 'Export: include secrets',
+            description: 'Whether exports, and the backups made before an import, contain secrets (password fields, and ' +
+                         'values whose name says they are secret) in plain text. With "no", they are replaced by "***", ' +
+                         'and an import keeps the value that is there; such a backup cannot bring back a changed secret. ' +
                          'Secrets typed into the scripts themselves are always exported.',
             parse: parseYesNo,
             hint: 'yes or no',
@@ -430,6 +431,11 @@
         {
             pattern: new RegExp('/notifications/api/notification/systems([?]|$)'),
             onData: (systems) => rememberIds(notificationSystemIds, systems),
+        },
+        // Target system > Audit Logs: the IDs of the persons (for Unmanage)
+        {
+            pattern: new RegExp('/audit/system/[^/?]+([?]|$)'),
+            onData: (answer) => rememberAuditPersons(answer),
         },
     ];
     const watchFor = (url) => WATCHES.find(w => w.pattern.test(url));
@@ -1265,6 +1271,118 @@
     function replaceWithPageLink(button, getUrl, title, iconClass) {
         button.style.display = 'none';
         button.after(createPageLink(getUrl, button.className, () => button.click(), title, iconClass));
+    }
+
+    // --- Target system > Audit Logs: Unmanage from the Person column ---
+    // HelloID has Unmanage only on a person's Entitlements tab, and a
+    // person who is no longer in the Persons list can't be opened there.
+    // The audit log has the person's ID (see WATCHES); HelloID's list of
+    // granted entitlements has the IDs that Unmanage needs. Unmanaging the
+    // account also unmanages its access and permissions, as in HelloID.
+    const AUDIT_SYSTEM_ROUTE = /^#\/target\/systems\/[^/]+\/configuration\/edit\/([^/?]+)\?(?:.*&)?tab=Audit/i;
+    const ENFORCED_STATE_PATH = '/service/rule-enforcement/api/enforcedstate';
+    const UNMANAGE_BTN_CLASS = 'tm-unmanage';
+    const auditPersonIds = new Map(); // display name -> Set of person IDs
+
+    function rememberAuditPersons(answer) {
+        const rows = Array.isArray(answer) ? answer : Array.isArray(answer?.pageData) ? answer.pageData : [];
+        rows.forEach(row => {
+            const name = row?.person?.displayName;
+            const id = row?.person?.personId;
+            if (typeof name !== 'string' || !id) return;
+            if (!auditPersonIds.has(name.trim())) auditPersonIds.set(name.trim(), new Set());
+            auditPersonIds.get(name.trim()).add(id);
+        });
+    }
+
+    const auditSystemId = () => {
+        const match = location.hash.match(AUDIT_SYSTEM_ROUTE);
+        return match ? decodeURIComponent(match[1]) : null;
+    };
+
+    function addUnmanageButtons() {
+        if (!auditSystemId()) return;
+        document.querySelectorAll('helloid-audit-log-overview ag-grid-angular').forEach(grid => {
+            grid.querySelectorAll('div.ag-body-viewport div[role="row"] div[col-id="person.displayName"]').forEach(cell => {
+                if (cell.querySelector(`.${UNMANAGE_BTN_CLASS}`)) return;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `btn btn-default btn-xs ${UNMANAGE_BTN_CLASS}`;
+                btn.title = 'Unmanage this person\'s account, access and permissions on this system';
+                const icon = document.createElement('i');
+                icon.className = 'fa-solid fa-link-slash';
+                btn.appendChild(icon);
+                ['mousedown', 'dblclick'].forEach(type => btn.addEventListener(type, (e) => e.stopPropagation()));
+                btn.addEventListener('click', async (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (btn.disabled) return;
+                    // The grid reuses its cells: the person of the row as it is now
+                    const name = cellTextWithout(cell, btn.parentElement).trim();
+                    btn.disabled = true;
+                    icon.className = 'fa-solid fa-spinner fa-spin';
+                    let result = 'fa-solid fa-link-slash';
+                    try {
+                        const done = await unmanagePerson(auditSystemId(), name);
+                        if (done) result = 'fa-solid fa-check';
+                    } catch (err) {
+                        console.warn('[HelloID UX] Unmanage failed', err);
+                        result = 'fa-solid fa-xmark';
+                        await showDialog('Unmanage failed', error(String(err?.message ?? err)));
+                    }
+                    icon.className = result;
+                    btn.disabled = false;
+                    setTimeout(() => { icon.className = 'fa-solid fa-link-slash'; }, 3000);
+                });
+                cell.addEventListener('mouseenter', () => {
+                    cell.title = cellTextWithout(cell, btn.parentElement).trim();
+                });
+                pinButtons(cell, btn);
+            });
+        });
+    }
+
+    // Asks first, with what will be unmanaged. True when it is done.
+    async function unmanagePerson(systemId, name) {
+        if (!gateway) throw new Error('No request of HelloID seen yet. Reload the page and try again.');
+        if (!systemId || !name) throw new Error('Could not tell which person or system this row is about.');
+        const ids = [...(auditPersonIds.get(name) ?? [])];
+        if (ids.length > 1) {
+            throw new Error(`There are ${ids.length} persons named "${name}" in this audit log. ` +
+                'Unmanage them on the Entitlements tab of the person instead.');
+        }
+        // By ID; without one (not seen yet), by the name in the list of granted entitlements
+        const query = new URLSearchParams({ skip: 0, take: SETTINGS.fetchAllTake, systems: systemId });
+        if (ids.length) query.set('person', ids[0]);
+        else query.set('search', name);
+        const granted = (await fetchFromGateway(`${ENFORCED_STATE_PATH}/granted?${query}`))?.pageData ?? [];
+        const states = granted.filter(s => s.systemId === systemId &&
+            (ids.length ? s.personEntitlementId?.personId === ids[0] : (s.personName ?? '').trim() === name));
+        const personIds = new Set(states.map(s => s.personEntitlementId?.personId));
+        if (personIds.size > 1) {
+            throw new Error(`There are ${personIds.size} persons named "${name}" with entitlements on this system. ` +
+                'Unmanage them on the Entitlements tab of the person instead.');
+        }
+        if (!states.length) {
+            await showDialog('Nothing to unmanage', `HelloID manages nothing for ${name} on this system (anymore).`);
+            return false;
+        }
+        // The account covers its access and permissions; without one, each entitlement on its own
+        const account = states.find(s => s.entitlement?.type === 'Account');
+        const toUnmanage = account ? [account] : states;
+        const list = states.map(s => `- ${s.entitlement?.type ?? '?'}: ${s.entitlementName ?? s.entitlement?.displayName ?? '?'}` +
+            (s.entitlement?.permissionDefinitionDisplayName ? ` (${s.entitlement.permissionDefinitionDisplayName})` : '')).join('\n');
+        const ok = await showDialog(`Unmanage ${name}`,
+            `HelloID stops managing these entitlements of ${name} on this system:\n\n${list}\n\n` +
+            'The account and what it has in the system stay as they are; HelloID no longer changes or removes them.' +
+            (account ? '' : '\n\nThere is no account: each entitlement is unmanaged on its own.'),
+            { confirm: true, confirmLabel: 'Unmanage', confirmClass: 'btn-warning', confirmIcon: 'fa-solid fa-link-slash' });
+        if (!ok) return false;
+        for (const state of toUnmanage) {
+            await sendToGateway(`${ENFORCED_STATE_PATH}/unmanage/${encodeURIComponent(systemId)}/` +
+                encodeURIComponent(state.enforcedStateId), 'POST', {});
+        }
+        return true;
     }
 
     // --- Business rules: Clone as a link ---
@@ -2262,6 +2380,12 @@
         ];
     }
 
+    // The groups of a configuration that have values (not those that
+    // describe something: scripts, forms, mappings, permissions and such)
+    const METADATA_GROUP = /script|form|mapping|permission|resource|threshold|correlation|migration|metadata/i;
+    const valueGroups = (configuration) => Object.keys(configuration).filter(group => isPlainObject(configuration[group]) &&
+        (group === 'scriptConfiguration' || !METADATA_GROUP.test(group)));
+
     function maskSecrets(configuration) {
         const masked = { ...configuration };
         settingSecretKeys(configuration).forEach(([group, key]) => {
@@ -2279,7 +2403,14 @@
                 if (isFilled(masked.scriptConfiguration[key])) masked.scriptConfiguration[key] = EXPORT_MASK;
             });
         }
-        return masked;
+        // Also deeper in those values, and in lists. Elsewhere: only what
+        // is marked as a secret.
+        const groups = valueGroups(configuration);
+        return Object.fromEntries(Object.entries(masked).map(([key, value]) => {
+            if (SECRET_NAME.test(key) && !NOT_A_VALUE.test(key) && isTextList(value)) return [key, value.map(() => EXPORT_MASK)];
+            const names = groups.includes(key) || (Array.isArray(value) && !METADATA_GROUP.test(key));
+            return [key, maskValues(value, null, { names })];
+        }));
     }
 
     // Which values are secrets, and whether HelloID returned one: also in
@@ -4992,7 +5123,17 @@
             const body = notificationFor(notification, match?.identifier ?? crypto.randomUUID(), fileSystemId, system);
             // Secrets the file left out ("***") keep the value they have here
             if (isPlainObject(body.notificationTemplateData)) {
-                body.notificationTemplateData = restoreValues(body.notificationTemplateData, current?.notificationTemplateData);
+                const emptied = [];
+                try {
+                    body.notificationTemplateData = restoreValues(body.notificationTemplateData,
+                        current && (current.notificationTemplateData ?? {}), { emptied });
+                    const { notificationTemplateData, ...others } = body;
+                    if (hasMask(others)) Object.assign(body, restoreValues(others, current, { emptied }));
+                } catch (e) {
+                    skipped += warn(`\n\nNotification "${notification.name}" is not imported: ${e.message}.`);
+                    continue;
+                }
+                if (emptied.length) skipped += warn(`\n\nNew notification "${notification.name}": ${emptiedNote(emptied)}.`);
             }
             if (match && sameNotification(body, current)) continue;
             requests.push({
@@ -5202,9 +5343,7 @@
         // (a secret that was left out of the file: "***" in it, whatever
         // the file says about its secrets)
         const configuration = data.configuration ?? {};
-        const leftOut = Object.values(configuration.scriptConfiguration ?? {}).includes(EXPORT_MASK) ||
-            settingSecretKeys(configuration).some(([group, key]) =>
-                (group ? configuration[group][key] : configuration[key]) === EXPORT_MASK);
+        const leftOut = hasMask(configuration);
         if (created && leftOut) {
             notes.push('the permissions of the new system can\'t be retrieved before its secrets are set: ' +
                        'set them, then import the file again to link the permissions');
@@ -5264,24 +5403,9 @@
     }
 
     // Secrets that were left out of the file ("***") keep the value the
-    // system has now
-    function restoreSecrets(configuration, current) {
-        const restored = { ...configuration };
-        // Settings of built-in types (see settingSecretKeys)
-        settingSecretKeys(configuration).forEach(([group, key]) => {
-            if (group) {
-                if (restored[group][key] !== EXPORT_MASK) return;
-                restored[group] = { ...restored[group], [key]: current[group]?.[key] ?? null };
-            } else if (restored[key] === EXPORT_MASK) {
-                restored[key] = current[key] ?? null;
-            }
-        });
-        if (!isPlainObject(configuration.scriptConfiguration)) return restored;
-        const values = { ...configuration.scriptConfiguration };
-        Object.keys(values).forEach(key => {
-            if (values[key] === EXPORT_MASK) values[key] = current.scriptConfiguration?.[key] ?? null;
-        });
-        return { ...restored, scriptConfiguration: values };
+    // system has now, wherever they are in it
+    function restoreSecrets(configuration, current, { isNew = false } = {}) {
+        return restoreValues(configuration, current, { isNew, empty: null });
     }
 
     const MAPPING_FIELD = 'mapping field ';
@@ -5691,7 +5815,7 @@
                 return auto.skip(`a new target system, but another one is already named "${name}"`);
             }
             if (auto.plan) {
-                return auto.planned({ isNew: true, name, notes: [missing, laterNote].filter(Boolean),
+                return auto.planned({ isNew: true, name, notes: [missing, laterNote, secretsNote([data.configuration])].filter(Boolean),
                     lines: ['a new target system, DISABLED, with:', ...steps.filter(step => step.applies?.(data.configuration) ?? true)
                         .map(step => `  - ${step.name}`)] });
             }
@@ -5736,7 +5860,7 @@
             }),
         });
         const current = await loadCurrent();
-        const fileConfiguration = restoreSecrets(data.configuration, current);
+        const fileConfiguration = restoreSecrets(data.configuration, current, { isNew: created });
         let configuration = {
             // A partial file: what it doesn't have stays as it is, also
             // within the scripts and the mapping
@@ -6065,7 +6189,7 @@
 
         // A file without secrets: those kept the values the system had
         const masked = Object.entries(data.configuration.scriptConfiguration ?? {})
-            .filter(([, value]) => value === EXPORT_MASK).map(([key]) => key);
+            .filter(([, value]) => hasMask(value)).map(([key]) => key);
         const valuesSkipped = unchosen.some(step => step.keys?.includes('scriptConfiguration'));
         const secrets = data.secretsIncluded !== false || valuesSkipped ? ''
             : '\n\nThe file was exported without secrets. ' +
@@ -6143,6 +6267,7 @@
     }
 
     async function sendToGateway(path, method, body) {
+        refuseMasked(body, `${method} ${path}`);
         const response = await origFetch.call(pageWindow, gateway.origin + path, {
             method,
             headers: body === undefined ? gateway.headers : { ...gateway.headers, 'Content-Type': 'application/json' },
@@ -8077,24 +8202,52 @@
         return candidates.find(isGridApi) ?? null;
     }
 
+    // The object for the order and widths of columns, the same way: since
+    // v31 the grid API itself, before that a column API (or its model)
+    const isColumnApi = (a) => a && typeof a.getAllDisplayedColumns === 'function' &&
+        ['moveColumns', 'applyColumnState'].some(name => typeof a[name] === 'function');
+    function columnApiFrom(o) {
+        if (!o || typeof o !== 'object') return null;
+        const bean = (name) => {
+            try { return o.getBean?.(name) ?? o.context?.getBean?.(name); } catch { return null; /* no such bean */ }
+        };
+        const candidates = [
+            o,
+            o.columnApi,
+            o.api,
+            o.gridApi,
+            o.beans?.columnApi,
+            o.gos?.columnApi,
+            o.gridOptionsService?.columnApi,
+            o.gridOptionsWrapper?.gridOptions?.columnApi,
+            o.gridOptions?.columnApi,
+            bean('columnApi'),
+            o.columnModel,
+            o.columnController,
+        ];
+        return candidates.find(isColumnApi) ?? null;
+    }
+
     // AG Grid stores its objects on DOM elements under keys like
     // "__ag_grid_instance" and "__AG_<random>" (the latter holds e.g. the
     // header cell component). Search those, one level deep.
-    function findGridApi(gridEl) {
+    function findOnGrid(gridEl, from) {
         const els = [gridEl, ...gridEl.querySelectorAll('.ag-root-wrapper, .ag-header-cell')];
         for (const el of els) {
             for (const key of Object.keys(el)) {
                 if (!/^__ag/i.test(key)) continue;
                 const value = el[key];
-                const api = gridApiFrom(value) ??
+                const found = from(value) ??
                     (value && typeof value === 'object'
-                        ? Object.values(value).map(gridApiFrom).find(Boolean)
+                        ? Object.values(value).map(from).find(Boolean)
                         : null);
-                if (api) return api;
+                if (found) return found;
             }
         }
         return null;
     }
+    const findGridApi = (gridEl) => findOnGrid(gridEl, gridApiFrom);
+    const findColumnApi = (gridEl, api) => columnApiFrom(api) ?? findOnGrid(gridEl, columnApiFrom);
 
     // Minimum widths we need for some columns (room for our buttons), per
     // grid API: { colId: px }. Set through the column definitions, so the
@@ -8481,6 +8634,425 @@
     }
 
     // =====================================================================
+    // Service Automation: "Last used" and "Last requested" columns
+    // =====================================================================
+    // A column in the list of delegated forms (the last submission of each
+    // form) and in the list of products (the last request of each). The
+    // dates come from HelloID's activity and request history, read in full
+    // from its Service Automation API server, whose address the portal
+    // gives. Read only. When it can't be read, the cells stay empty and
+    // their tooltip says why.
+
+    const USAGE_PAGE_SIZE = 1000;
+    const USAGE_MAX_PAGES = 200;
+    const USAGE_MAX_AGE_MS = 5 * 60 * 1000;
+    const USAGE_WIDTH = 170;
+    const USAGE_MIN_WIDTH = 120;
+    const USAGE_SHRINK_TO = 100; // other columns don't get narrower than this
+    // The place and width of the column are set when it is added, and
+    // checked after these times (ms), as the page may size its columns later
+    const USAGE_CHECKS = [200, 1000, 3000];
+    // HelloID may hide the column when it sets up its grid (a state that
+    // doesn't know it). Within this time (ms) it is shown again, and no
+    // more often than this per time the column is added.
+    const USAGE_SHOW_MS = 15000;
+    const USAGE_MAX_SHOWS = 5;
+    const USAGE_TOKEN_MAX_AGE_MS = 5 * 60 * 1000; // a token is valid for 10 minutes
+    const USAGE_MAX_ADDS = 10; // per grid: no endless loop if it keeps dropping the column
+
+    //   page:    the address (only the list itself)
+    //   fields:  columns the list has, so another grid is left alone
+    //   module:  whose API server the portal is asked for
+    //   queries: what is read; the rows of all of them count together
+    const USAGE_COLUMNS = [
+        {
+            colId: 'tm-last-used',
+            page: new RegExp('^/admin/delegatedforms/?$', 'i'),
+            fields: ['name', 'isEnabled'],
+            rowId: (row) => row.id,
+            header: 'Last used',
+            none: 'No activity found',
+            title: 'The last time this form was submitted. Opening a form does not count.',
+            module: 'activity',
+            path: '/service/activity/api/activities/delegated-forms',
+            queries: [{ 'filters.SubmissionStates[0]': 'Submitted' }],
+            latest: latestSubmissions,
+        },
+        {
+            colId: 'tm-last-requested',
+            page: new RegExp('^/admin/selfservice/products/?$', 'i'),
+            fields: ['name', 'description'],
+            rowId: (row) => row.selfServiceProductGuid,
+            header: 'Last requested',
+            none: 'No requests found',
+            title: 'The last time this product was requested, whatever became of the request ' +
+                   '(denied, withdrawn and recertification included).',
+            module: 'product',
+            path: '/service/product/api/requests/history',
+            // Whether "false" leaves recertifications out is not known
+            queries: [{ onlyrecertification: 'false' }, { onlyrecertification: 'true' }],
+            latest: latestRequests,
+        },
+    ];
+    const USAGE_RETENTION = 'Counts only what HelloID still has: older entries may have been removed.';
+
+    // colId -> { time, loading, latest, incomplete, failure, warned, api }
+    const usageStates = new Map();
+
+    const usageKey = (guid) => (typeof guid === 'string' ? guid.toLowerCase() : '');
+
+    // Keeps the latest time per ID (UTC, also without a time zone in it)
+    function keepLatest(latest, guid, time) {
+        const key = usageKey(guid);
+        if (!key || typeof time !== 'string') return;
+        const ms = Date.parse(/(z|[+-]\d\d:?\d\d)$/i.test(time) ? time : `${time}Z`);
+        if (!Number.isNaN(ms) && !(latest.get(key) >= ms)) latest.set(key, ms);
+    }
+
+    // Activities: the form and the time are in their events, and an
+    // activity without a submission is only an opened form
+    function latestSubmissions(activities, latest = new Map()) {
+        activities.forEach(activity => {
+            if (!Array.isArray(activity?.events)) return;
+            activity.events
+                .filter(e => e?.activityType === 'DelegatedFormSubmitted')
+                .forEach(e => keepLatest(latest, e.delegatedFormId, e.addedAtUtc));
+        });
+        return latest;
+    }
+
+    function latestRequests(requests, latest = new Map()) {
+        requests.forEach(r => keepLatest(latest, r?.selfServiceProductGUID, r?.requestedTime));
+        return latest;
+    }
+
+    // Errors of ours: their message has no data in it, so it can be shown
+    const usageError = (message) => Object.assign(new Error(message), { usage: true });
+
+    async function usageJson(response, what) {
+        if (!response.ok) throw usageError(`HelloID answered ${response.status} for ${what}`);
+        try {
+            return await response.json();
+        } catch {
+            throw usageError(`HelloID's answer for ${what} could not be read`);
+        }
+    }
+
+    async function fetchFromPortal(path, what, accept = 'application/json, text/plain, */*') {
+        const response = await origFetch.call(pageWindow, location.origin + path, {
+            cache: 'no-store',
+            headers: { Accept: accept },
+            credentials: 'same-origin',
+        });
+        if (new URL(response.url).origin !== location.origin) throw usageError(`HelloID sent us elsewhere for ${what}`);
+        return response;
+    }
+
+    // Where the portal says the API server of a module is. (The double
+    // slash is how HelloID asks for it too.)
+    async function serviceOrigin(module) {
+        const what = 'the address of its API server';
+        const answer = await usageJson(await fetchFromPortal(`//api/v3/sa/url/${module}`, what), what);
+        let url = null;
+        try { url = typeof answer === 'string' ? new URL(answer) : null; } catch { /* not an address */ }
+        if (url?.protocol !== 'https:') throw usageError('HelloID did not give a secure address of its API server');
+        return url.origin;
+    }
+
+    // The token the admin pages use for that API server. Only kept while a
+    // column loads, and only sent to the address the portal gave.
+    async function signedToken() {
+        const what = 'the token of its API server';
+        const token = await usageJson(
+            await fetchFromPortal('/server/v2/security/token/signed', what, 'application/json'), what);
+        if (typeof token !== 'string' || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) {
+            throw usageError(`HelloID's answer for ${what} is not as expected`);
+        }
+        return token;
+    }
+
+    // A request with the token. It is renewed while there is much to do,
+    // and once (per load; or per what "once" is) when it is refused.
+    async function fetchWithToken(session, path, { headers = {}, ...init } = {}, once = session) {
+        for (;;) {
+            if (!session.token || Date.now() - session.tokenTime > USAGE_TOKEN_MAX_AGE_MS) {
+                session.token = await signedToken();
+                session.tokenTime = Date.now();
+            }
+            const response = await origFetch.call(pageWindow, session.origin + path, {
+                ...init,
+                cache: 'no-store',
+                headers: { Accept: 'application/json, text/plain, */*', ...headers, Authorization: `Bearer ${session.token}` },
+                credentials: 'omit',
+                redirect: 'error', // the token goes nowhere else
+            });
+            if (response.status === 401 && !once.retried) {
+                once.retried = true;
+                session.token = null;
+                continue;
+            }
+            return response;
+        }
+    }
+
+    // One page of the history
+    async function fetchUsagePage(session, path) {
+        const answer = await usageJson(await fetchWithToken(session, path), 'the history');
+        const data = answer?.Data;
+        if (answer?.Success === false || !Array.isArray(data?.data) || typeof data.total !== 'number') {
+            throw usageError("HelloID's answer for the history is not as expected");
+        }
+        return data;
+    }
+
+    // Reads everything. incomplete: there was more than could be read.
+    async function fetchUsage(column) {
+        const session = { origin: await serviceOrigin(column.module), token: null, tokenTime: 0, retried: false };
+        const latest = new Map();
+        let incomplete = false;
+        for (const query of column.queries) {
+            let read = 0;
+            let total = Infinity;
+            for (let page = 0; page < USAGE_MAX_PAGES && read < total; page++) {
+                const params = new URLSearchParams({
+                    language: 'EN', skip: read, take: USAGE_PAGE_SIZE, search: '', searchFields: '', ...query,
+                });
+                const data = await fetchUsagePage(session, `${column.path}?${params}`);
+                total = data.total;
+                if (!data.data.length) break;
+                column.latest(data.data, latest);
+                read += data.data.length; // also when HelloID gives fewer than asked for
+            }
+            if (read < total) incomplete = true;
+        }
+        return { latest, incomplete };
+    }
+
+    // Reads the dates, unless they were read (or failed) recently
+    async function loadUsage(column, state) {
+        if (state.loading || (state.time != null && Date.now() - state.time < USAGE_MAX_AGE_MS)) return;
+        state.loading = true;
+        try {
+            Object.assign(state, await fetchUsage(column), { failure: null });
+        } catch (e) {
+            const reason = e?.usage ? e.message : 'the request failed';
+            Object.assign(state, { latest: null, incomplete: false, failure: reason });
+            if (!state.warned) {
+                state.warned = true;
+                console.warn(`[HelloID UX] Column "${column.header}" could not be filled: ${reason}`);
+            }
+        } finally {
+            state.time = Date.now();
+            state.loading = false;
+        }
+        try {
+            state.api?.refreshCells?.({ columns: [column.colId], force: true });
+        } catch { /* the grid is gone */ }
+    }
+
+    // Text and tooltip of a cell
+    function usageCell(column, state, row) {
+        const key = usageKey(row && column.rowId(row));
+        if (!key) return { text: '', title: '' };
+        const explained = `${column.title}\n${USAGE_RETENTION}`;
+        if (state.failure) return { text: '', title: `Could not be read: ${state.failure}.` };
+        if (!state.latest) return { text: '', title: 'Loading...' };
+        const part = state.incomplete ? '\nThe history could not be read in full, so there may be a later one.' : '';
+        const time = state.latest.get(key);
+        if (time != null) {
+            const text = new Date(time).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+            return { text, title: `${explained}${part}` };
+        }
+        // Nothing in only a part of the history says nothing
+        return { text: state.incomplete ? '' : column.none, title: `${explained}${part}` };
+    }
+
+    function usageColumnDef(column, state, hide = false) {
+        return {
+            colId: column.colId,
+            headerName: column.header,
+            headerTooltip: `${column.title}\n${USAGE_RETENTION}`,
+            width: USAGE_WIDTH,
+            minWidth: USAGE_MIN_WIDTH,
+            flex: null, // also when the grid's defaults have one
+            hide,
+            suppressSizeToFit: true,
+            sortable: false,
+            resizable: true,
+            // Not from the grid's defaults: it accepts only one of the two
+            cellRendererFramework: null,
+            // So the cell is drawn again when its row arrives or changes
+            valueGetter: (p) => usageKey(p.data && column.rowId(p.data)),
+            cellRenderer: (p) => {
+                const { text, title } = usageCell(column, state, p.data);
+                const span = document.createElement('span');
+                span.textContent = text;
+                span.title = title;
+                return span;
+            },
+        };
+    }
+
+    const usageAdds = new WeakMap(); // grid API -> times the column was added
+
+    const columnIdOf = (c) => c.getColId();
+
+    // Moves the column to its place (a grid that has columns already puts
+    // a new one last, wherever it is in the definitions): before the last
+    // column if that is the one with the buttons (no field), else last
+    function placeUsageColumn(columns, colId) {
+        const shown = columns.getAllDisplayedColumns();
+        const own = shown.find(c => columnIdOf(c) === colId);
+        const last = shown.filter(c => c !== own).at(-1);
+        if (!own || !last) return;
+        const before = last.getColDef().field ? null : last;
+        if (before ? shown.indexOf(own) === shown.indexOf(before) - 1 : shown.at(-1) === own) return;
+        // Among all columns, also the hidden ones
+        const all = (columns.getAllGridColumns?.() ?? shown).map(columnIdOf).filter(id => id !== colId);
+        const at = before ? all.indexOf(columnIdOf(before)) : all.length;
+        if (at < 0) return;
+        if (columns.moveColumns) {
+            columns.moveColumns([colId], at);
+        } else {
+            columns.applyColumnState({
+                state: [...all.slice(0, at), colId, ...all.slice(at)].map(id => ({ colId: id })), applyOrder: true,
+            });
+        }
+    }
+
+    function setColumnWidth(columns, colId, width) {
+        if (columns.setColumnWidth) columns.setColumnWidth(colId, width);
+        else columns.setColumnWidths?.([{ key: colId, newWidth: width }], false, true, 'api');
+    }
+
+    // Makes the columns fit in the width of the grid: lets the grid do it,
+    // or else (or when that isn't enough) narrows the widest columns that
+    // show a value
+    function fitUsageColumn(gridEl, api, columns, colId) {
+        const range = api.getHorizontalPixelRange?.();
+        const width = gridEl.querySelector('.ag-center-cols-viewport')?.clientWidth || (range ? range.right - range.left : 0);
+        if (!(width > 0)) return; // not shown (yet)
+        const shown = () => columns.getAllDisplayedColumns().filter(c => !c.getPinned?.());
+        const excess = () => shown().reduce((sum, c) => sum + c.getActualWidth(), 0) - width;
+        const own = shown().find(c => columnIdOf(c) === colId);
+        if (!own) return;
+        if (own.getActualWidth() > USAGE_WIDTH) setColumnWidth(columns, colId, USAGE_WIDTH);
+        if (excess() > 0) api.sizeColumnsToFit?.();
+        const narrowable = shown().filter(c => c.getColDef().field);
+        for (let i = 0; i < narrowable.length && excess() > 0; i++) {
+            const widest = narrowable.reduce((a, b) => (b.getActualWidth() > a.getActualWidth() ? b : a));
+            const to = Math.max(USAGE_SHRINK_TO, Math.floor(widest.getActualWidth() - excess()));
+            if (to >= widest.getActualWidth()) return;
+            setColumnWidth(columns, columnIdOf(widest), to);
+        }
+    }
+
+    const usageChecks = new WeakMap(); // grid API -> { moved, resized, timers }
+
+    // A column the page hid (the user: see settleUsageColumn) is shown.
+    // Hidden columns are not among the displayed ones.
+    const isUsageHidden = (columns, colId) => (columns?.getColumn?.(colId) ??
+        columns?.getAllGridColumns?.()?.find(c => columnIdOf(c) === colId))?.isVisible?.() === false;
+    function showUsageColumn(columns, colId, checks) {
+        if (!checks.mayShow() || !isUsageHidden(columns, colId)) return;
+        checks.shows++;
+        if (columns.setColumnsVisible) columns.setColumnsVisible([colId], true);
+        else if (columns.setColumnVisible) columns.setColumnVisible(colId, true);
+        else columns.applyColumnState?.({ state: [{ colId, hide: false }] });
+    }
+
+    // Puts the column in its place and in view. Only just after it was
+    // added, and never against what the user drags or hides.
+    function settleUsageColumn(gridEl, api, colId) {
+        let checks = usageChecks.get(api);
+        if (!checks) {
+            checks = { moved: false, resized: false, hidden: false, timers: [], shows: 0, until: 0, busy: false, waiting: false };
+            usageChecks.set(api, checks);
+            const byUser = (e) => /^(ui|autosizeColumns$)/i.test(e?.source ?? '');
+            api.addEventListener?.('columnMoved', (e) => { if (byUser(e)) checks.moved = true; });
+            api.addEventListener?.('columnResized', (e) => { if (byUser(e)) checks.resized = true; });
+            api.addEventListener?.('columnVisible', (e) => {
+                const list = e?.columns ?? [e?.column].filter(Boolean);
+                if (/^(ui|toolPanel|columnMenu|contextMenu)/i.test(e?.source ?? '') && list.some(c => columnIdOf(c) === colId)) {
+                    checks.hidden = e.visible === false;
+                }
+                checks.late();
+            });
+            // A grid that is set up late: checked again. (Not during a check,
+            // so what a check changes doesn't cause another one.)
+            // Later, as the grid says what it shows before it says who hid it.
+            checks.mayShow = () => !checks.hidden && Date.now() <= checks.until && checks.shows < USAGE_MAX_SHOWS;
+            checks.late = () => {
+                if (checks.busy || checks.waiting || !checks.mayShow() || !checks.isHidden()) return;
+                checks.waiting = true;
+                setTimeout(() => {
+                    checks.waiting = false;
+                    if (checks.mayShow() && checks.isHidden()) checks.check();
+                }, 0);
+            };
+            ['displayedColumnsChanged', 'newColumnsLoaded'].forEach(name => api.addEventListener?.(name, () => checks.late()));
+        }
+        checks.timers.forEach(clearTimeout);
+        checks.shows = 0;
+        checks.until = Date.now() + USAGE_SHOW_MS;
+        checks.isHidden = () => {
+            try {
+                return isUsageHidden(findColumnApi(gridEl, api), colId);
+            } catch {
+                return false; // the grid is gone
+            }
+        };
+        const check = () => {
+            if (checks.busy) return;
+            checks.busy = true;
+            try {
+                const columns = findColumnApi(gridEl, api);
+                if (!columns) return;
+                showUsageColumn(columns, colId, checks);
+                if (!checks.moved) placeUsageColumn(columns, colId);
+                if (!checks.resized) fitUsageColumn(gridEl, api, columns, colId);
+            } catch { /* the grid is gone, or works in another way: it stays as it is */ } finally {
+                checks.busy = false;
+            }
+        };
+        checks.check = check;
+        checks.timers = USAGE_CHECKS.map(ms => setTimeout(check, ms));
+        check();
+    }
+
+    function addUsageColumn() {
+        const column = USAGE_COLUMNS.find(c => c.page.test(location.pathname));
+        if (!column) return;
+        if (!usageStates.has(column.colId)) usageStates.set(column.colId, { time: null, latest: null });
+        const state = usageStates.get(column.colId);
+        try {
+            for (const gridEl of document.querySelectorAll(AG_GRIDS)) {
+                const api = findGridApi(gridEl);
+                const defs = api?.getColumnDefs();
+                if (!defs || !column.fields.every(f => defs.some(d => d.field === f))) continue;
+                state.api = api;
+
+                if (!defs.some(d => d.colId === column.colId)) {
+                    const adds = usageAdds.get(api) ?? 0;
+                    if (adds >= USAGE_MAX_ADDS) return;
+                    usageAdds.set(api, adds + 1);
+                    // Before the last column, if that is the one with the buttons
+                    const at = defs.at(-1).field ? defs.length : defs.length - 1;
+                    setColumnDefs(api, [...defs.slice(0, at), usageColumnDef(column, state, usageChecks.get(api)?.hidden === true), ...defs.slice(at)]);
+                    setMinColumnWidth(api, column.colId, USAGE_MIN_WIDTH);
+                    settleUsageColumn(gridEl, api, column.colId);
+                }
+                loadUsage(column, state);
+                return;
+            }
+        } catch {
+            if (state.warned) return;
+            state.warned = true;
+            console.warn(`[HelloID UX] Column "${column.header}" could not be added`);
+        }
+    }
+
+    // =====================================================================
     // Notifications: export and import
     // =====================================================================
     // Notification Configurations: an Export button in each row (next to
@@ -8539,34 +9111,167 @@
         if (isPlainObject(parent) && last in parent) parent[last] = value;
     }
 
-    // The values of a form (data) with its secrets as "***": the password
-    // fields of the form, and any value whose name says so
-    function maskValues(values, fields) {
-        if (SETTINGS.exportSecrets || !isPlainObject(values)) return values;
+    // A variable or the like that says it is a secret ({ name, value,
+    // secret: true }, or bit 1 of the options of the admin pages): these
+    // values of it are the secret
+    const SECRET_PARTS = /^(value|realValue|resolvesTo)$/i;
+    const isMarkedSecret = (o) => Object.keys(o).some(key => (/^secret$/i.test(key) && o[key] === true) ||
+        (/^options$/i.test(key) && Number.isInteger(o[key]) && (o[key] & 1) === 1));
+    const isSecretPart = (o, key) => SECRET_PARTS.test(key) && isMarkedSecret(o);
+    const isTextList = (v) => Array.isArray(v) && v.length > 0 && v.every(item => typeof item === 'string');
+    // In lists: what defines something has no values, and a script or a
+    // label isn't a secret because of its name
+    const DEFINITION_NAME = /^(scripts|scriptConfigurationForm|formSchema|fieldGroup|templateOptions)$/i;
+    const NOT_A_VALUE = /script|label|title|placeholder/i;
+
+    // Values with their secrets as "***": the password fields of the form
+    // (fields), any value whose name says so, and whatever is marked as a
+    // secret, also in lists. names: false for what only describes
+    // something (forms, mappings, permissions and such): what is in those
+    // has names with such a word in them, so only what is marked counts.
+    function maskValues(values, fields, { names = true } = {}) {
+        if (SETTINGS.exportSecrets || (!isPlainObject(values) && !Array.isArray(values))) return values;
         const copy = structuredClone(values);
-        const byName = (o) => Object.keys(o).forEach(key => {
-            if (isPlainObject(o[key])) byName(o[key]);
-            else if (SECRET_NAME.test(key) && isFilled(o[key])) o[key] = EXPORT_MASK;
-        });
-        byName(copy);
+        const walk = (o, byName, inList) => {
+            if (Array.isArray(o)) {
+                o.forEach(item => walk(item, byName, true));
+            } else if (isPlainObject(o)) {
+                Object.keys(o).forEach(key => {
+                    const value = o[key];
+                    const named = byName && SECRET_NAME.test(key);
+                    const isValue = named && !NOT_A_VALUE.test(key);
+                    if (isSecretPart(o, key)) {
+                        if (value != null && value !== '') o[key] = EXPORT_MASK;
+                    } else if (isValue && isTextList(value)) {
+                        o[key] = value.map(() => EXPORT_MASK);
+                    } else if (named && (isValue || !inList) && isFilled(value)) {
+                        o[key] = EXPORT_MASK;
+                    } else {
+                        walk(value, byName && !(inList && DEFINITION_NAME.test(key)), inList);
+                    }
+                });
+            }
+        };
+        walk(copy, names, false);
         (fields ?? []).filter(f => f?.templateOptions?.type === 'password' && f.key)
             .forEach(f => { if (isFilled(getIn(copy, f.key))) setIn(copy, f.key, EXPORT_MASK); });
         return copy;
     }
 
-    // Values the file left out ("***") get the value they have here, or
-    // else an empty one
-    function restoreValues(values, current) {
-        if (!isPlainObject(values)) return values;
-        const copy = structuredClone(values);
-        const walk = (o, path) => Object.keys(o).forEach(key => {
-            const at = path ? `${path}.${key}` : key;
-            if (isPlainObject(o[key])) walk(o[key], at);
-            else if (o[key] === EXPORT_MASK) o[key] = getIn(current, at) ?? '';
-        });
-        walk(copy, '');
-        return copy;
+    // Where a value has "***" in it, also in a text that is JSON; null:
+    // nowhere. Not in what only describes a value: there it is a text.
+    const TEXT_ONLY = /^(templateOptions|label|title|placeholder|description)$/i;
+    function maskedPath(value, path = '') {
+        if (value === EXPORT_MASK) return path || '(all of it)';
+        if (typeof value === 'string' && value.includes(`"${EXPORT_MASK}"`)) {
+            try {
+                const parsed = JSON.parse(value);
+                return typeof parsed === 'object' ? maskedPath(parsed, path) : null;
+            } catch {
+                return null;
+            }
+        }
+        const inside = Array.isArray(value) ? value.map((item, i) => [`${path}[${i}]`, item])
+            : isPlainObject(value) ? Object.keys(value).filter(key => !TEXT_ONLY.test(key)).map(key => [path ? `${path}.${key}` : key, value[key]])
+            : [];
+        for (const [where, item] of inside) {
+            const found = maskedPath(item, where);
+            if (found !== null) return found;
+        }
+        return null;
     }
+    const hasMask = (value) => maskedPath(value) !== null;
+    // The last check of everything that is sent to HelloID: what was left
+    // out of a file is never written as if it were the value
+    function refuseMasked(body, what) {
+        const path = body === undefined ? null : maskedPath(body);
+        if (path === null) return;
+        throw new Error(`Not sent: ${what} would write "${EXPORT_MASK}" (a secret that was left out of the file) as the value of ${path}.`);
+    }
+
+    // Which entry of a list here an entry of the file's list is: by GUID,
+    // or else by name (if only one has it). Never by its place, and not by
+    // a number only: that is another item in another environment.
+    const ENTRY_GUID = /^(?!0{8}-)[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
+    function entriesHere(list, current) {
+        const found = new Map();
+        const here = new Set((Array.isArray(current) ? current : []).filter(isPlainObject));
+        const take = (entry, match) => {
+            if (!match) return;
+            found.set(entry, match);
+            here.delete(match);
+        };
+        const ids = (o) => Object.keys(o).filter(key => /^(id|guid|automationVariableGuid)$/i.test(key) && o[key] != null)
+            .map(key => String(o[key]).trim().toLowerCase());
+        const guids = (o) => ids(o).filter(id => ENTRY_GUID.test(id));
+        const shareOne = (a, b) => a.some(id => b.includes(id));
+        const entries = list.filter(isPlainObject);
+        entries.forEach(entry => {
+            const matches = [...here].filter(h => shareOne(guids(h), guids(entry)));
+            if (matches.length === 1) take(entry, matches[0]);
+        });
+        const nameIn = (o) => {
+            // (a field of a form has a key instead)
+            const key = Object.keys(o).find(k => k.toLowerCase() === 'name' && isFilled(o[k])) ??
+                (isPlainObject(o.templateOptions) && isFilled(o.key) ? 'key' : undefined);
+            return key ? o[key].trim() : null;
+        };
+        const named = entries.filter(entry => nameIn(entry) !== null);
+        const left = () => named.filter(entry => !found.has(entry));
+        left().forEach(entry => take(entry, [...here].find(h => nameIn(h) === nameIn(entry) && shareOne(ids(h), ids(entry)))));
+        left().filter((entry, _, all) => all.filter(e => nameIn(e) === nameIn(entry)).length === 1).forEach(entry => {
+            const matches = [...here].filter(h => nameIn(h) === nameIn(entry));
+            if (matches.length === 1) take(entry, matches[0]);
+        });
+        return found;
+    }
+
+    // Values the file left out ("***"), wherever they are and whatever tool
+    // wrote the file, get the value they have here. isNew: what they are
+    // for is made new, so they are empty (their names are added to emptied,
+    // to tell the user). Otherwise a secret in a list whose entry can't be
+    // found here is not emptied: that is an error, so what it is in is not
+    // imported. empty: what a missing value is.
+    function restoreValues(values, current, { isNew = current === null || current === undefined, emptied = [], empty = '' } = {}) {
+        if (!isPlainObject(values) && !Array.isArray(values)) return values;
+        const refuse = (label, why) => new Error(`a secret that the file left out ("${EXPORT_MASK}") in the list "${label || 'values'}" ${why}`);
+        const lost = 'is of an entry that can\'t be found here by its ID or a unique name; importing it would empty the secret';
+        const missing = (label, value) => {
+            if (isNew) emptied.push(label);
+            return value;
+        };
+        const restored = (value, here, label) => {
+            if (value === EXPORT_MASK) return here ?? missing(label, empty);
+            if (Array.isArray(value)) return restoredList(value, here, label);
+            if (!isPlainObject(value)) return value;
+            return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
+                restored(item, isPlainObject(here) && Object.hasOwn(here, key) ? here[key] : undefined, label ? `${label}.${key}` : key)]));
+        };
+        const restoredList = (list, here, label) => {
+            if (list.includes(EXPORT_MASK)) {
+                if (!list.every(item => item === EXPORT_MASK)) throw refuse(label, 'is among other values, so which one it is can\'t be told');
+                if (Array.isArray(here)) return here;
+                if (!isNew) throw refuse(label, 'is not here; importing it would empty the secret');
+                return missing(label, []);
+            }
+            const found = entriesHere(list, here);
+            return list.map(item => {
+                if (!hasMask(item)) return item;
+                const match = found.get(item);
+                if (!match && !isNew) throw refuse(label, lost);
+                return restored(item, match, label);
+            });
+        };
+        return restored(structuredClone(values), current, '');
+    }
+
+    // For what is made new: which of these values the file has no secret for
+    function secretsNote(list) {
+        const emptied = [];
+        list.forEach(values => restoreValues(values, null, { isNew: true, emptied }));
+        return emptied.length ? emptiedNote(emptied) : '';
+    }
+    const emptiedNote = (emptied) => `empty, as the file has no secrets: ${[...new Set(emptied)].join(', ')}`;
 
     // A notification system with the secrets of its configuration as "***"
     function maskNotificationSystem(system) {
@@ -8840,6 +9545,18 @@
             const current = match ? await fetchFromGateway(NOTIFICATION_PATH(match.identifier)) : null;
             const rest = Object.fromEntries(Object.entries(notification)
                 .filter(([key]) => !NOTIFICATION_NAMES.includes(key) && key !== 'lastChange' && key !== 'couldNotRead'));
+            const emptied = [];
+            let templateData;
+            try {
+                templateData = restoreValues(rest.notificationTemplateData,
+                    current && (current.notificationTemplateData ?? {}), { emptied });
+                const { notificationTemplateData, ...others } = rest;
+                if (hasMask(others)) Object.assign(rest, restoreValues(others, current, { emptied }));
+            } catch (e) {
+                skipped.push(`${label}: ${e.message}`);
+                continue;
+            }
+            if (emptied.length) notes.push(`${label}: ${emptiedNote(emptied)}`);
             const body = {
                 ...rest,
                 identifier: match?.identifier ?? crypto.randomUUID(),
@@ -8847,7 +9564,7 @@
                 customEventId,
                 notificationSystemId: sender.systemId,
                 notificationTemplateId: templateId,
-                notificationTemplateData: restoreValues(rest.notificationTemplateData, current?.notificationTemplateData),
+                notificationTemplateData: templateData,
                 dataReferences: references.filter(Boolean),
                 tenantUrl: location.origin,
                 // A new one does nothing until it has been checked
@@ -9062,7 +9779,8 @@
         const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
         const fileConfig = isPlainObject(file.systemConfiguration) ? file.systemConfiguration : null;
         const currentConfig = current?.systemConfiguration;
-        const configValues = (config) => restoreValues(fileConfig?.data, config?.data) ?? {};
+        const emptied = []; // the secrets of a new one that are empty
+        const configValues = (config) => restoreValues(fileConfig?.data, config && (config.data ?? {}), { isNew: created, emptied }) ?? {};
         const templateWork = current ? templatesFor(withScripts(current)) : null;
         const names = (items) => items.map(item => `"${item.displayName}"`).join(', ');
         const differs = {
@@ -9143,7 +9861,7 @@
         if (auto?.plan) {
             return auto.planned({ isNew: created, id: found?.systemId, name: found?.displayName ?? name,
                 lines: [created ? 'a new notification system, with:' : 'overwrites:', ...chosenParts.map(label => `  - ${label}`)],
-                notes: problemsNow });
+                notes: [...problemsNow, created && differs.values && secretsNote([fileConfig?.data])].filter(Boolean) });
         }
         if (!auto && !await showDialog('Import notification system', `${header}\n\n` +
             (created ? `A NEW notification system "${name}" (PowerShell) will be made, with:\n`
@@ -9226,7 +9944,8 @@
                 '\n\nThe steps before it were done; the ones after it were not.');
             throw Object.assign(new Error(String(e?.message ?? e)), { shown: true });
         }
-        await progress.finish('Import finished.\n\nThe page reloads when you close this message.');
+        await progress.finish('Import finished.' + warn(created && emptied.length ? `\n\nNote: ${emptiedNote(emptied)}.` : '') +
+            '\n\nThe page reloads when you close this message.');
         reloadAfterImport();
         return true;
     }
@@ -9496,9 +10215,11 @@
         // The file's parts as they would be written (secrets left out of
         // the file keep the value they have here)
         const fileValues = parseJsonText(file.scriptConfiguration, null);
+        const { scriptConfiguration: _values, ...rest } = file;
+        const others = hasMask(rest) ? { ...file, ...restoreValues(rest, current) } : file;
         const restored = isPlainObject(fileValues)
-            ? { ...file, scriptConfiguration: JSON.stringify(restoreValues(fileValues, parseJsonText(current?.scriptConfiguration, {}))) }
-            : file;
+            ? { ...others, scriptConfiguration: JSON.stringify(restoreValues(fileValues, parseJsonText(current?.scriptConfiguration, {}), { isNew: created })) }
+            : others;
         const sameBody = (part, a, b) => (part.same ? part.same(a, b) : JSON.stringify(a ?? null) === JSON.stringify(b ?? null));
         const differs = Object.fromEntries(SOURCE_PARTS.map(part =>
             [part.key, created || !sameBody(part, part.of(restored), part.of(current))]));
@@ -9563,7 +10284,8 @@
             .filter(part => differs[part.key]).map(part => part.label + (part.detail ? ` (${part.detail})` : ''));
         if (auto?.plan) {
             return auto.planned({ isNew: created, id: found?.systemId, name: found?.displayName ?? name,
-                lines: [created ? 'a new source system, with:' : 'overwrites:', ...chosenLabels.map(label => `  - ${label}`)] });
+                lines: [created ? 'a new source system, with:' : 'overwrites:', ...chosenLabels.map(label => `  - ${label}`)],
+                notes: [created && secretsNote([fileValues])].filter(Boolean) });
         }
         if (!auto && !await showDialog('Import source system', `${header}\n\n` +
             (created ? `A NEW source system "${name}" will be made, with:\n` : `This will overwrite in "${found.displayName}":\n`) +
@@ -9811,9 +10533,7 @@
         const plans = [];
         for (const { name, data } of files) {
             const item = type.item(data);
-            const match = here.find(h => type.idOf(h) && type.idOf(h) === type.idOf(item)) ??
-                here.find(h => sameText(type.nameOf(h), type.nameOf(item))) ?? null;
-            plans.push({ file: name, data, item, match, label: `"${type.nameOf(item)}"`, ...await type.prepare(data, match, ctx) });
+            plans.push({ file: name, data, item, label: `"${type.nameOf(item)}"`, ...await prepareItem(type, here, data, ctx) });
         }
         const blocked = plans.filter(p => p.blocked);
         const same = plans.filter(p => !p.blocked && p.match && !p.changes.length);
@@ -9898,11 +10618,15 @@
         }
 
         const progress = showProgress(type.title, chosen.map(p => `${p.label} (${how(p)})`));
+        const afterwards = [];
         let index = 0;
         try {
             for (const plan of chosen) {
                 progress.set(index, 'busy');
+                const told = plan.notes.length;
                 await type.write(plan, ctx);
+                // (what it has to say about it afterwards)
+                plan.notes.slice(told).forEach(note => afterwards.push(`${plan.label}: ${note}`));
                 progress.set(index++, 'done');
             }
         } catch (e) {
@@ -9911,7 +10635,7 @@
                 '\n\nThe items before it were imported; the ones after it were not.');
             throw Object.assign(new Error(String(e?.message ?? e)), { shown: true });
         }
-        await progress.finish('Import finished.' + (type.finishNote ? `\n\n${type.finishNote}` : '') +
+        await progress.finish('Import finished.' + warn(afterwards.length ? `\n\n${afterwards.join('\n')}` : '') + (type.finishNote ? `\n\n${type.finishNote}` : '') +
             '\n\nThe page reloads when you close this message.');
         reloadAfterImport();
         return true;
@@ -10492,6 +11216,1115 @@
 
     const SETTING_IMPORTS = [SOURCE_CONFIGURATION_IMPORT, AGGREGATION_IMPORT, LIFECYCLE_IMPORT, EXCLUDED_PERSONS_IMPORT, RECONCILIATION_IMPORT];
 
+    // --- Service Automation: the client ---
+    // The objects of the admin pages (products, forms, variables and so
+    // on) are on four kinds of servers: the portal (JSON, or forms of its
+    // older pages), the Service Automation API server, and the server of
+    // the dynamic forms. The portal says where the other two are; a token
+    // is only sent there, and is only kept while something runs.
+    // What has another shape than expected is an error: nothing is
+    // written then.
+    const SA_PAGE_SIZE = 1000;
+    const SA_MAX_PAGES = 200;
+    const SA_BATCH = 8; // reads at the same time
+    const SA_GUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
+    const isGuid = (v) => typeof v === 'string' && SA_GUID.test(v) && v !== '00000000-0000-0000-0000-000000000000';
+    const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && a !== '' && a.toLowerCase() === b.toLowerCase();
+    const sameName = (a, b) => typeof a === 'string' && typeof b === 'string' && a.trim() !== '' &&
+        a.trim().toLowerCase() === b.trim().toLowerCase();
+
+    // The value of the header AngularAntiForgeryToken, which HelloID's own
+    // pages send with everything they save as JSON: that of a cookie of the
+    // portal. Read for each save, as HelloID may change it; not kept or
+    // logged, and only sent to the portal and the servers it gave.
+    const ANTI_FORGERY_COOKIE = 'XSRF-FORM-TOKEN';
+    function getAntiForgeryToken() {
+        const cookie = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith(`${ANTI_FORGERY_COOKIE}=`));
+        let token = '';
+        try { token = decodeURIComponent(cookie?.slice(ANTI_FORGERY_COOKIE.length + 1) ?? ''); } catch { /* not as expected */ }
+        if (!/^[\x21-\x7e]+$/.test(token)) {
+            throw new Error(`the anti-forgery token of HelloID (cookie ${ANTI_FORGERY_COOKIE}) is not here or not as expected. Reload the page, ` +
+                            'sign in again if needed, and try again. Nothing was saved');
+        }
+        return token;
+    }
+    const antiForgeryHeader = () => ({ AngularAntiForgeryToken: getAntiForgeryToken() });
+
+    // What an answer has in it: some have { Success, Message, Data }
+    // around it, some don't
+    function saData(answer, what) {
+        if (!isPlainObject(answer) || !('Success' in answer)) return answer;
+        if (answer.Success !== true) {
+            const message = typeof answer.Message === 'string' ? answer.Message.slice(0, 300) : '';
+            throw new Error(`HelloID refused ${what}${message ? `: ${message}` : ''}`);
+        }
+        return answer.Data;
+    }
+    const isHtml = (text) => /^\s*<(!doctype|html)/i.test(text);
+    async function saJson(response, what) {
+        if (!response.ok) throw new Error(`HelloID answered ${response.status} for ${what}`);
+        let answer;
+        try { answer = JSON.parse(await response.text()); } catch { throw new Error(`HelloID's answer for ${what} could not be read`); }
+        return saData(answer, what);
+    }
+    // The answer of a save: JSON, or a text, or nothing. (Not its text when
+    // it failed: what was sent may be in it.)
+    async function saSaved(response, what) {
+        const text = await response.text().catch(() => '');
+        let answer = text;
+        try { answer = JSON.parse(text); } catch { /* not JSON, also when it went well */ }
+        if (!response.ok) {
+            const message = isPlainObject(answer) && typeof answer.Message === 'string' ? `: ${answer.Message.slice(0, 300)}`
+                // (a text only: HelloID says what is wrong; not for variables, as their value could be in it)
+                : typeof answer === 'string' && answer !== text && !/variable/i.test(what) ? `: ${answer.slice(0, 300)}` : '';
+            throw new Error(`HelloID answered ${response.status} for ${what}${message}`);
+        }
+        if (typeof answer === 'string' && isHtml(answer)) throw new Error(`HelloID answered with a page for ${what} (signed out?)`);
+        return saData(answer, what);
+    }
+
+    // The rows in an answer, and how many there are in all (null: it
+    // doesn't say, so these are all)
+    function saRowsIn(answer, what) {
+        if (Array.isArray(answer)) return { rows: answer, total: null };
+        if (isPlainObject(answer) && Array.isArray(answer.data)) {
+            if (Number.isInteger(answer.total)) return { rows: answer.data, total: answer.total };
+        }
+        throw new Error(`HelloID's answer for ${what} is not as expected`);
+    }
+    // All rows of a list, read in pages. A list that can't be read in full
+    // is an error: what is missing in it would be made again.
+    async function saAllRows(what, readPage) {
+        const all = [];
+        for (let page = 0; page < SA_MAX_PAGES; page++) {
+            const { rows, total } = saRowsIn(await readPage(all.length, page + 1), what);
+            all.push(...rows);
+            if (total === null || all.length >= total) {
+                if (!all.every(isPlainObject)) throw new Error(`HelloID's answer for ${what} is not as expected`);
+                return all;
+            }
+            if (!rows.length) break;
+        }
+        throw new Error(`${what} could not be read in full`);
+    }
+    async function inBatches(items, work) {
+        const results = [];
+        for (let i = 0; i < items.length; i += SA_BATCH) results.push(...await Promise.all(items.slice(i, i + SA_BATCH).map(work)));
+        return results;
+    }
+
+    // The controls of a form as a browser would send them, with the hidden
+    // twins of checkboxes
+    function formControls(form) {
+        return [...form.elements].filter(el => el.name && !el.disabled && /^(input|select|textarea)$/i.test(el.tagName)).flatMap(el => {
+            const type = /^input$/i.test(el.tagName) ? String(el.getAttribute('type') ?? 'text').toLowerCase() : el.tagName.toLowerCase();
+            if (['submit', 'button', 'reset', 'image'].includes(type)) return [];
+            if (type === 'select') {
+                return [{ name: el.name, type, values: [...el.selectedOptions].map(o => o.value), options: [...el.options].map(o => o.value) }];
+            }
+            if (['checkbox', 'radio'].includes(type)) {
+                return [{ name: el.name, type, value: el.hasAttribute('value') ? el.getAttribute('value') : 'on', checked: el.hasAttribute('checked') }];
+            }
+            return [{ name: el.name, type, value: type === 'file' ? '' : el.value }];
+        });
+    }
+    // The value of one field: whether a checkbox is ticked, else its text
+    // (undefined: the form has no such field)
+    function formValue(form, name) {
+        const own = form.controls.filter(c => c.name === name);
+        const box = own.filter(c => c.type === 'checkbox');
+        const radios = own.filter(c => c.type === 'radio');
+        if (box.length === 1 && own.every(c => c === box[0] || c.type === 'hidden')) return box[0].checked;
+        if (radios.length) return radios.find(c => c.checked)?.value ?? '';
+        if (own.length === 1 && own[0].type === 'select') return own[0].values[0] ?? '';
+        return own.length === 1 ? own[0].value.replace(/\r\n?/g, '\n') : undefined;
+    }
+    function setFormValue(form, name, value) {
+        const own = form.controls.filter(c => c.name === name);
+        const now = formValue(form, name);
+        const unknown = () => new Error(`HelloID's page has no field "${name}" as expected`);
+        if (now === undefined || (typeof now === 'boolean') !== (typeof value === 'boolean')) throw unknown();
+        if (typeof now === 'boolean') {
+            own.find(c => c.type === 'checkbox').checked = value;
+        } else if (own.some(c => c.type === 'radio')) {
+            if (!own.some(c => c.value === value)) throw unknown();
+            own.forEach(c => { c.checked = c.value === value; });
+        } else if (own[0].type === 'select') {
+            if (!own[0].options.includes(value)) throw unknown();
+            own[0].values = [value];
+        } else {
+            own[0].value = String(value ?? '');
+        }
+    }
+    // [name, value, isFile], in the order of the form
+    const formEntries = (form) => form.controls.flatMap(c => (c.type === 'select' ? c.values.map(v => [c.name, v, false])
+        : ['checkbox', 'radio'].includes(c.type) && !c.checked ? []
+        : [[c.name, c.type === 'file' ? '' : c.value.replace(/\r\n?|\n/g, '\r\n'), c.type === 'file']]));
+
+    const REQUEST_TOKEN = '__RequestVerificationToken';
+    function createSaClient() {
+        const gateways = new Map(); // module -> session
+        let formsServer = null;
+        const what = (path) => path.split('?')[0];
+        const gatewayFor = (module) => {
+            if (!gateways.has(module)) {
+                gateways.set(module, serviceOrigin(module).then(origin => ({ origin, token: null, tokenTime: 0 })));
+            }
+            return gateways.get(module);
+        };
+        // The portal's address of the dynamic forms server
+        const formsFor = () => (formsServer ??= (async () => {
+            const answer = await saJson(await fetchFromPortal('/server/v2/bootstrap', 'the portal\'s settings'), 'the portal\'s settings');
+            const path = answer?.applicationSettings?.dynamicFormsServicePath;
+            let url = null;
+            try { url = typeof path === 'string' ? new URL(path) : null; } catch { /* not an address */ }
+            if (url?.protocol !== 'https:' || url.username || url.password) {
+                throw new Error('HelloID did not give a secure address of the dynamic forms server');
+            }
+            return { origin: url.origin, base: url.pathname.replace(/\/+$/, ''), token: null, tokenTime: 0 };
+        })());
+        const send = async (session, path, method, body) => {
+            refuseMasked(body, `${method} ${what(path)}`);
+            const response = await fetchWithToken(session, path, {
+                method,
+                headers: { 'Content-Type': 'application/json', ...antiForgeryHeader() },
+                body: JSON.stringify(body),
+            }, { retried: false });
+            return saSaved(response, `${method} ${what(path)}`);
+        };
+        const readWithToken = async (session, path) => saJson(await fetchWithToken(session, path, {}, { retried: false }), what(path));
+        return {
+            portal: async (path) => saJson(await fetchFromPortal(path, what(path)), what(path)),
+            async sendToPortal(path, method, body) {
+                refuseMasked(body, `${method} ${what(path)}`);
+                const response = await origFetch.call(pageWindow, location.origin + path, {
+                    method,
+                    cache: 'no-store',
+                    headers: { Accept: 'application/json, text/plain, */*', 'Content-Type': 'application/json', ...antiForgeryHeader() },
+                    body: JSON.stringify(body),
+                    credentials: 'same-origin',
+                    redirect: 'error',
+                });
+                return saSaved(response, `${method} ${what(path)}`);
+            },
+            gateway: async (module, path) => readWithToken(await gatewayFor(module), path),
+            sendToGateway: async (module, path, method, body) => send(await gatewayFor(module), path, method, body),
+            async forms(path) {
+                const session = await formsFor();
+                return readWithToken(session, session.base + path);
+            },
+            async sendToForms(path, method, body) {
+                const session = await formsFor();
+                return send(session, session.base + path, method, body);
+            },
+            // The form of a page that has this field, with what is in it
+            async readForm(path, field) {
+                const response = await fetchFromPortal(path, what(path), 'text/html');
+                if (!response.ok) throw new Error(`HelloID answered ${response.status} for ${what(path)}`);
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const forms = [...doc.querySelectorAll('form')].map(el => ({ el, controls: formControls(el) }))
+                    .filter(form => [REQUEST_TOKEN, field].every(name => form.controls.some(c => c.name === name)));
+                if (forms.length !== 1) throw new Error(`HelloID's page ${what(path)} does not have the form that is expected`);
+                const [{ el, controls }] = forms;
+                const url = new URL(el.getAttribute('action') || path, location.origin + path);
+                if (String(el.getAttribute('method')).toLowerCase() !== 'post' || url.origin !== location.origin ||
+                    url.pathname.replace(/\/+$/, '').toLowerCase() !== what(path).replace(/\/+$/, '').toLowerCase()) {
+                    throw new Error(`The form of HelloID's page ${what(path)} is not as expected`);
+                }
+                // (the page puts the script of a form in its editor, not in its field)
+                const editors = [...el.querySelectorAll('#editor')];
+                return { path: url.pathname + url.search, controls, multipart: /multipart/i.test(el.getAttribute('enctype') ?? ''),
+                    editor: editors.length === 1 ? editors[0].textContent : undefined };
+            },
+            // Sends a form as a browser would, with every field in it
+            async sendForm(form) {
+                form.controls.forEach(c => refuseMasked(c.type === 'select' ? c.values : c.value, `${what(form.path)}, field ${c.name}`));
+                let body;
+                if (form.multipart) {
+                    body = new (pageWindow.FormData ?? FormData)();
+                    formEntries(form).forEach(([name, value, isFile]) => {
+                        if (isFile) body.append(name, new Blob([], { type: 'application/octet-stream' }), '');
+                        else body.append(name, value);
+                    });
+                } else {
+                    body = new URLSearchParams(formEntries(form).map(([name, value]) => [name, value])).toString();
+                }
+                const response = await origFetch.call(pageWindow, location.origin + form.path, {
+                    method: 'POST',
+                    cache: 'no-store',
+                    headers: { Accept: 'text/html', ...(form.multipart ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' }) },
+                    body,
+                    credentials: 'same-origin',
+                });
+                const where = new URL(response.url);
+                if (where.origin !== location.origin || !/^\/admin(\/|$)/i.test(where.pathname)) {
+                    throw new Error(`HelloID sent us elsewhere after ${what(form.path)} (signed out?)`);
+                }
+                if (!response.ok) throw new Error(`HelloID answered ${response.status} for POST ${what(form.path)}`);
+                if (response.redirected) return;
+                // The same page again: with what is wrong in it?
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const wrong = [...doc.querySelectorAll('.field-validation-error, .validation-summary-errors')]
+                    .map(el => el.textContent.trim()).filter(Boolean);
+                if (wrong.length) throw new Error(`HelloID did not save it: ${wrong.join('; ').slice(0, 300)}`);
+            },
+        };
+    }
+
+    // --- Service Automation: what objects point at ---
+    // GUIDs are given by HelloID, so they are others in another
+    // environment. An export has the names of what an object points at
+    // (references), and the import finds those here by GUID, else by name.
+    const SA_PATHS = {
+        variables: '/server/v2/variable/library',
+        productCategories: '/admin/selfservice/categories',
+        applicationCategories: '/Admin/ApplicationCategories',
+        formCategories: '/service/delegatedform/api/delegatedformscategories',
+        delegatedForms: '/service/delegatedform/api/delegatedform',
+        workflows: '/service/product/api/approval-workflows',
+        dynamicForms: '/api/v1/dynamicforms',
+        products: '/server/v2/admin/products',
+        powerShell: '/Admin/PowerShell',
+        agentPools: '/server/v2/admin/agentpools',
+    };
+    const enc = encodeURIComponent;
+    const kendoRows = (client, path) => saAllRows(path, (skip, page) => client.portal(
+        `${path}?take=${SA_PAGE_SIZE}&skip=${skip}&page=${page}&pageSize=${SA_PAGE_SIZE}`));
+    const nameOfAny = (name) => (isPlainObject(name) ? Object.entries(name).sort(([a], [b]) => (b.toLowerCase() === 'en') - (a.toLowerCase() === 'en'))
+        .map(([, text]) => text).find(isFilled) : name);
+    // Every row must have what it is known by
+    function asExpected(rows, what, ...tests) {
+        if (!rows.every(row => isPlainObject(row) && tests.every(test => test(row)))) throw new Error(`HelloID's answer for ${what} is not as expected`);
+        return rows;
+    }
+    const applicationCategoryName = (c) => [c?.NameEN, c?.fields?.NameEN, ...(Array.isArray(c?.LocalizedNames) ? c.LocalizedNames.map(n => n?.Text) : []),
+        ...['DE', 'NL', 'FR', 'IT', 'ES'].flatMap(l => [c?.[`Name${l}`], c?.fields?.[`Name${l}`]])].find(isFilled);
+    const SA_LISTS = {
+        variables: async (c) => asExpected(saRowsIn(await c.portal(SA_PATHS.variables), 'the variables').rows, 'the variables',
+            v => isFilled(v.name), v => Number.isInteger(v.options)),
+        productCategories: async (c) => asExpected(await kendoRows(c, `${SA_PATHS.productCategories}/getall`), 'the categories',
+            r => isGuid(r.SelfServiceCategoryGUID), r => isPlainObject(r.Name)),
+        applicationCategories: async (c) => asExpected(await kendoRows(c, '/admin/applicationcategories/getCategoriesAsync'), 'the application categories',
+            r => isGuid(r.ApplicationCategoryGUID), r => isFilled(applicationCategoryName(r))),
+        formCategories: async (c) => asExpected(await saAllRows('the categories', skip => c.gateway('delegated-forms',
+            `${SA_PATHS.formCategories}/paged?search=&skip=${skip}&take=${SA_PAGE_SIZE}`)), 'the categories', r => isGuid(r.id), r => isPlainObject(r.name)),
+        delegatedForms: async (c) => asExpected(await saAllRows('the delegated forms', skip => c.gateway('delegated-forms',
+            `${SA_PATHS.delegatedForms}/getallforgrid?search=&skip=${skip}&take=${SA_PAGE_SIZE}`)), 'the delegated forms', r => isGuid(r.id)),
+        workflows: async (c) => asExpected(await saAllRows('the approval workflows', skip => c.gateway('product',
+            `${SA_PATHS.workflows}/overview?skip=${skip}&take=${SA_PAGE_SIZE}`)), 'the approval workflows', r => isGuid(r.approvalWorkflowGUID)),
+        dynamicForms: async (c) => asExpected(await saAllRows('the dynamic forms', skip => c.forms(
+            `${SA_PATHS.dynamicForms}grid?search=&skip=${skip}&take=${SA_PAGE_SIZE}`)), 'the dynamic forms', r => isGuid(r.dynamicFormGUID)),
+        products: async (c) => asExpected(await saAllRows('the products', skip => c.portal(
+            `${SA_PATHS.products}/overview?skip=${skip}&take=${SA_PAGE_SIZE}`)), 'the products', r => isGuid(r.selfServiceProductGuid)),
+        powerShell: async (c) => asExpected(await kendoRows(c, '/admin/powershell/getall'), 'the PowerShell scripts', r => isGuid(r.PowerShellGUID)),
+        agentPools: async (c) => asExpected(saRowsIn(await c.portal(SA_PATHS.agentPools), 'the agent pools').rows, 'the agent pools', r => isGuid(r.agentPoolGUID)),
+        dataSources: async (c) => asExpected(await saAllRows('the data sources', skip => c.gateway('datasource',
+            `/service/datasource/api/datasource?skip=${skip}&take=${SA_PAGE_SIZE}`)), 'the data sources', r => isGuid(r.dataSourceGUID)),
+        // (without the show filters HelloID gives no groups, and only those
+        // of the sources that are asked for)
+        async groups(c) {
+            const sources = saRowsIn(await c.portal('//server/v2/admin/group/getsources'), 'the sources of the groups').rows;
+            if (!sources.every(isFilled)) throw new Error('HelloID\'s answer for the sources of the groups is not as expected');
+            return asExpected(await saAllRows('the groups', skip => c.portal(`//server/v2/admin/group/getall?${new URLSearchParams({
+                skip, take: SA_PAGE_SIZE, search: '', searchFields: '', cachebust: Date.now(), showEnabledGroups: true, showDisabledGroups: true,
+                showDeletedGroups: false, showGroupsWithoutSource: true, selectedADSources: sources.join(',') })}`)), 'the groups', r => isGuid(r.groupGUID));
+        },
+        tasks: (c) => kendoRows(c, '/admin/automation/GetAllActive'),
+        applications: (c) => kendoRows(c, '/admin/applications/getall'),
+        systems: async (c) => saRowsIn(await c.portal('/server/v2/admin/provisioning/systems/getbyfilter?filter='), 'the systems').rows,
+    };
+    // label: for the user; contents: the kind of export file that makes
+    // them; ids(row): the first one is what others point at
+    const SA_REFERENCES = {
+        groups: { label: 'group', ids: r => [r.groupGUID], name: r => r.name, extra: r => ({ source: r.source ?? null }),
+            same: (row, ref) => (ref.source ?? null) === (row.source ?? null) },
+        agentPools: { label: 'agent pool', ids: r => [r.agentPoolGUID], name: r => r.name },
+        productCategories: { label: 'category', contents: 'saProductCategory', ids: r => [r.SelfServiceCategoryGUID], name: r => nameOfAny(r.Name) },
+        formCategories: { label: 'category', contents: 'saDelegatedFormCategory', ids: r => [r.id], name: r => nameOfAny(r.name) },
+        workflows: { label: 'approval workflow', contents: 'saApprovalWorkflow', ids: r => [r.approvalWorkflowGUID], name: r => r.name },
+        dynamicForms: { label: 'dynamic form', contents: 'saDynamicForm', ids: r => [r.formOriginalGUID, r.dynamicFormGUID], name: r => r.name },
+        dataSources: { label: 'data source', ids: r => [r.dataSourceGUID], name: r => r.name,
+            extra: r => ({ type: r.type ?? null, nativeType: r.nativeType ?? null }),
+            // (HelloID's own: whatever they are called there)
+            same: (row, ref) => (ref.nativeType ?? null) === (row.nativeType ?? null),
+            sameKind: (row, ref) => isFilledValue(ref.nativeType) && row.nativeType === ref.nativeType },
+    };
+    const isFilledValue = (v) => v !== null && v !== undefined && v !== '';
+
+    // What an export or import needs: the client, the lists (read once),
+    // and the names and IDs of what objects point at
+    function saContext() {
+        const client = createSaClient();
+        const lists = new Map();
+        const ctx = {
+            client,
+            list(kind) {
+                if (!lists.has(kind)) lists.set(kind, SA_LISTS[kind](client));
+                return lists.get(kind);
+            },
+            forget: (kind) => lists.delete(kind),
+            // (forms: with the ID that others point at)
+            async directory(kind) {
+                const rows = await ctx.list(kind);
+                if (kind !== 'dynamicForms' || rows.every(r => isGuid(r.formOriginalGUID))) return rows;
+                const key = 'dynamicForms in full';
+                if (!lists.has(key)) lists.set(key, inBatches(rows, async r => (isGuid(r.formOriginalGUID) ? r : readDynamicForm(r.dynamicFormGUID, ctx))));
+                return lists.get(key);
+            },
+            // The names for an export: { kind: [{ id, name, ... }] }, of { kind: [ids] }
+            async references(wanted) {
+                const references = {};
+                const couldNotRead = [];
+                for (const [kind, ids] of Object.entries(wanted)) {
+                    const used = [...new Set(ids.filter(isGuid))];
+                    if (!used.length) continue;
+                    const type = SA_REFERENCES[kind];
+                    try {
+                        const rows = await ctx.directory(kind);
+                        references[kind] = used.flatMap(id => {
+                            const row = rows.find(r => type.ids(r).some(i => sameId(i, id)));
+                            return row ? [{ id, name: type.name(row), ...type.extra?.(row) }] : [];
+                        });
+                    } catch (e) {
+                        couldNotRead.push(`the names of its ${type.label}s (${e?.message ?? e})`);
+                    }
+                }
+                return { references, couldNotRead };
+            },
+        };
+        return ctx;
+    }
+
+    // The one here for an ID of a file: { id, row } or { pending }, or
+    // { problem }
+    async function saReference(kind, id, data, ctx) {
+        const type = SA_REFERENCES[kind];
+        if (!isFilledValue(id) || (typeof id === 'string' && SA_GUID.test(id) && !isGuid(id))) return { id };
+        const rows = await ctx.directory(kind);
+        const own = rows.find(r => type.ids(r).some(i => sameId(i, id)));
+        if (own) return { id: type.ids(own)[0], row: own };
+        const list = data.references?.[kind];
+        const ref = (Array.isArray(list) ? list : []).find(r => sameId(r?.id, id));
+        if (!ref || !isFilled(ref.name)) return { problem: `its ${type.label} ${id} is not here, and the file does not say its name` };
+        const kindHere = type.sameKind ? rows.filter(r => type.sameKind(r, ref)) : [];
+        const named = kindHere.length ? kindHere : rows.filter(r => sameName(type.name(r), ref.name) && (type.same?.(r, ref) ?? true));
+        if (named.length === 1) return { id: type.ids(named[0])[0], row: named[0] };
+        if (named.length > 1) return { problem: `there are ${named.length} ${type.label}s named "${ref.name}" here` };
+        if (type.contents && ctx.pending?.(type.contents, ref.name)) {
+            ctx.need?.(saProvides(type.contents, ref.name));
+            return { id: `pending:${ref.name}`, pending: ref.name };
+        }
+        return { problem: `its ${type.label} "${ref.name}" is not in this HelloID environment` };
+    }
+    const saProvides = (contents, name) => `${SA_NAMES[contents]} "${String(name).trim()}"`;
+
+    // --- Service Automation: what can be imported ---
+    // Each works as the items of Provisioning (see importItems), made from:
+    //   contents, name ("product"), plural
+    //   json: saved as JSON (needs the anti-forgery token)
+    //   list(ctx): the rows here; idOf, nameOf: of a row and of an item
+    //   keyOf: what it is found by without its ID (its name)
+    //   read(id, ctx): the item, as the export has it
+    //   points(item): { kind: [ids] }, what it points at
+    //   plan({ data, item, current, ref, ctx }): { wanted, was, refuse,
+    //           notes }; was: the same of what is here
+    //   save({ wanted, current, item, ctx }) -> the ID
+    const ordered = (value) => (Array.isArray(value) ? value.map(ordered) : isPlainObject(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value ?? null);
+    const sameValue = (a, b) => JSON.stringify(ordered(a)) === JSON.stringify(ordered(b));
+    const saChanges = (wanted, was) => {
+        const differs = Object.keys(wanted).filter(key => !sameValue(wanted[key], was[key]));
+        return keyChanges(Object.fromEntries(differs.map(key => [key, wanted[key]])), was, differs);
+    };
+    const pick = (item, keys) => Object.fromEntries(keys.map(key => [key, item?.[key] ?? null]));
+    const sameEnvironment = (data) => data.exportedFrom === location.origin;
+
+    function saImport(spec) {
+        const keyOf = spec.keyOf ?? spec.nameOf;
+        const label = `${spec.name[0].toUpperCase()}${spec.name.slice(1)}`;
+        const type = {
+            ...spec,
+            title: `Import ${spec.plural.toLowerCase()}`,
+            valid: (data) => isPlainObject(data.item) && isFilled(spec.nameOf(data.item)),
+            context: async () => saContext(),
+            item: (data) => data.item,
+            provides: (item) => saProvides(spec.contents, spec.nameOf(item)),
+            list: (ctx) => {
+                spec.forgets?.forEach(ctx.forget);
+                return spec.list(ctx);
+            },
+            // By ID, else by its name. Several with that name: it can't be told.
+            async match(here, item, ctx) {
+                const own = here.find(h => sameId(spec.idOf(h), spec.idOf(item)));
+                const keys = spec.keysHere ? await spec.keysHere(here, ctx, own) : new Map(here.map(h => [h, keyOf(h)]));
+                const named = here.filter(h => sameName(keys.get(h), keyOf(item)));
+                if (own) {
+                    if (named.some(h => h !== own)) {
+                        throw new Error(`the one with its ID is "${spec.nameOf(own)}", and another one here is already called "${keyOf(item)}"`);
+                    }
+                    return own;
+                }
+                if (named.length > 1) throw new Error(`there are ${named.length} called "${keyOf(item)}" here`);
+                return named[0] ?? null;
+            },
+            async prepare(data, match, ctx) {
+                const blocked = (reason) => ({ blocked: reason, changes: [], problems: [], notes: [] });
+                try {
+                    const item = data.item;
+                    if (spec.contents !== 'saVariable' && spec.mask !== false && hasMask(item)) return blocked('it has a secret that was left out of the file ("***")');
+                    // Two of the file that go to the same one
+                    ctx.claims ??= new Map();
+                    const claim = match ? `id:${spec.idOf(match)}` : `name:${String(keyOf(item)).trim().toLowerCase()}`;
+                    if ((ctx.claims.get(claim) ?? data) !== data) return blocked('another one of these files goes to the same one');
+                    ctx.claims.set(claim, data);
+
+                    const current = match ? await spec.read(spec.idOf(match), ctx) : null;
+                    const missing = [];
+                    const notes = [];
+                    const ref = async (kind, id) => {
+                        const found = await saReference(kind, id, data, ctx);
+                        if (found.problem) missing.push(found.problem);
+                        if (found.pending) notes.push(`its ${SA_REFERENCES[kind].label} "${found.pending}" is linked after it is made`);
+                        return found.id ?? id;
+                    };
+                    const plan = await spec.plan({ data, item, current, ref, ctx });
+                    notes.push(...plan.notes ?? []);
+                    const changes = current ? plan.lines?.(plan.wanted, plan.was) ?? saChanges(plan.wanted, plan.was)
+                        : [`a new ${spec.name}${plan.isNew ? `, ${plan.isNew}` : ''}`];
+                    if (current && !changes.length) return { ...plan, current, changes, problems: [], notes: [] };
+                    const refused = [...missing, ...plan.refuse ?? []];
+                    if (refused.length) return blocked([...new Set(refused)].join('; '));
+                    if (spec.json) getAntiForgeryToken(); // (can it be saved at all?)
+                    return { ...plan, item, current, changes, problems: [], notes };
+                } catch (e) {
+                    return blocked(String(e?.message ?? e));
+                }
+            },
+            async write(plan, ctx) {
+                if (JSON.stringify(plan.wanted).includes('"pending:')) throw new Error('what it points at was not made');
+                const id = await spec.save({ wanted: plan.wanted, current: plan.current, item: plan.item, ctx });
+                // Did HelloID take it over? (It isn't written again.)
+                try {
+                    const now = await spec.read(id, ctx);
+                    const left = saChanges(plan.wanted, (await spec.plan({ data: { item: now, exportedFrom: location.origin }, item: now,
+                        current: now, ref: async (kind, refId) => (await saReference(kind, refId, {}, ctx)).id ?? refId, ctx })).was);
+                    const names = left.map(line => line.split(':')[0]);
+                    if (names.length) plan.notes.push(`after saving, HelloID has something else for: ${names.join(', ')}. Check it`);
+                } catch (e) {
+                    plan.notes.push(`saved, but it could not be read again to check it (${e?.message ?? e})`);
+                }
+            },
+            async backup(match, ctx) {
+                const item = await spec.read(spec.idOf(match), ctx);
+                const { references, couldNotRead } = await ctx.references(spec.points?.(item) ?? {});
+                return {
+                    ...exportHeader(spec.contents),
+                    secretsIncluded: SETTINGS.exportSecrets,
+                    name: spec.nameOf(item),
+                    item: spec.mask === false ? item : maskValues(item),
+                    references,
+                    ...(couldNotRead.length ? { couldNotRead } : {}),
+                };
+            },
+            label,
+        };
+        return type;
+    }
+    // After making one: its ID, from the answer, or else the new row
+    async function newIdOf(spec, ctx, answer, before, name) {
+        const given = typeof answer === 'string' ? answer.trim() : spec.idOf(isPlainObject(answer) ? answer : {});
+        if (isGuid(given)) return given;
+        const rows = (await spec.list(ctx)).filter(r => !before.some(b => sameId(spec.idOf(b), spec.idOf(r))) && sameName(nameOfAny(spec.nameOf(r)), name));
+        if (rows.length !== 1) throw new Error(`HelloID did not say that "${name}" was made: check whether it is there`);
+        return spec.idOf(rows[0]);
+    }
+
+    const nonEmpty = (v) => isFilledValue(v) && v !== 0 && v !== false && !(Array.isArray(v) && !v.length) &&
+        v !== '00000000-0000-0000-0000-000000000000';
+
+    // Variables: only those of users. Only the changed ones are sent;
+    // HelloID keeps the others. Never deletes one.
+    const VARIABLE_SECRET = 1;
+    const VARIABLE_BUILT_IN = 2;
+    const isBuiltInVariable = (v) => (v.options & VARIABLE_BUILT_IN) !== 0;
+    const VARIABLE_IMPORT = saImport({
+        contents: 'saVariable', name: 'variable', plural: 'Variables', json: true, forgets: ['variables'],
+        list: async (ctx) => (await ctx.list('variables')).filter(v => !isBuiltInVariable(v)),
+        // (what uses a variable uses its name, and so does this)
+        idOf: (v) => v?.name,
+        nameOf: (v) => v?.name,
+        async read(name, ctx) {
+            const row = (await ctx.list('variables')).find(v => !isBuiltInVariable(v) && sameId(v.name, name));
+            if (!row) throw new Error('the variable is not in the library');
+            return row;
+        },
+        async plan({ item, current, ctx }) {
+            const refuse = [];
+            const notes = [];
+            const secret = isMarkedSecret(item);
+            const masked = secret && item.value === EXPORT_MASK;
+            if (!Number.isInteger(item.options) || isBuiltInVariable(item)) refuse.push('it is not a variable of users');
+            if (!['string', 'object'].includes(typeof item.value)) refuse.push('its value is not a text');
+            if (nonEmpty(item.itemGuid)) refuse.push('it belongs to one item, and is not in the library for all');
+            const all = await ctx.list('variables');
+            if (!current && all.some(v => sameName(v.name, item.name))) refuse.push('HelloID has a built-in variable with that name');
+            if (current && isMarkedSecret(current) !== secret) {
+                refuse.push(`it is ${isMarkedSecret(current) ? 'a secret here, and not in the file' : 'not a secret here, and one in the file'}`);
+            }
+            // (HelloID's pages make the ID of a new one: of the same kind as the others)
+            if (!current && !all.some(v => isGuid(v.id))) refuse.push('HelloID\'s variables have other IDs than expected');
+            if (!current && masked) notes.push('its secret is EMPTY, as it is not in the file: fill it in');
+            else if (masked) notes.push('its secret is not in the file: it stays as it is');
+            if (current && secret && !masked && !SETTINGS.exportSecrets && item.value !== current.value) {
+                notes.push('the backup does not have the secret that is here now (setting "Export: include secrets")');
+            }
+            const value = masked ? current?.value ?? '' : item.value ?? '';
+            return {
+                wanted: { name: item.name, value, secret }, was: { name: current?.name, value: current?.value ?? '', secret: Boolean(current && isMarkedSecret(current)) },
+                refuse,
+                notes,
+                lines: (wanted, was) => (secret ? saChanges(wanted, was).map(line => line.split(':')[0]).map(key => (key === 'value' ? 'value (secret)' : key))
+                    : saChanges(wanted, was)),
+            };
+        },
+        async save({ wanted, current, item, ctx }) {
+            const secret = isMarkedSecret(item);
+            const row = current ? { ...current, name: wanted.name, value: wanted.value, isUpdated: true } : {
+                ...item, id: crypto.randomUUID(), name: wanted.name, value: wanted.value,
+                realValue: secret ? '' : wanted.value, resolvesTo: secret ? '' : item.resolvesTo ?? null,
+                isNew: true, isAdded: true, isTemp: true, isUpdated: false, isDeleted: false,
+            };
+            await ctx.client.sendToPortal(`${SA_PATHS.variables}/update`, 'POST', { variables: [row] });
+            ctx.forget('variables');
+            const now = (await ctx.list('variables')).filter(v => !isBuiltInVariable(v) && sameName(v.name, wanted.name));
+            if (now.length !== 1) throw new Error('HelloID did not save the variable');
+            return now[0].name;
+        },
+    });
+
+    // Categories of products: a form of an older page
+    const SA_LANGUAGES = ['EN', 'DE', 'NL', 'FR', 'IT', 'ES'];
+    const categoryShape = (c) => c && {
+        ...Object.fromEntries(SA_LANGUAGES.map(l => [`Name.${l}`, c.Name?.[l] ?? ''])),
+        IsEnabled: c.IsEnabled === true, UseFaIcon: c.UseFaIcon === true, FaIcon: c.FaIcon ?? '', Icon: c.Icon ?? '',
+    };
+    const PRODUCT_CATEGORY_IMPORT = saImport({
+        contents: 'saProductCategory', name: 'self-service category', plural: 'Self-service categories', forgets: ['productCategories'],
+        list: (ctx) => ctx.list('productCategories'),
+        idOf: (c) => c?.SelfServiceCategoryGUID,
+        nameOf: (c) => nameOfAny(c?.Name),
+        async read(id, ctx) {
+            const row = (await ctx.list('productCategories')).find(c => sameId(c.SelfServiceCategoryGUID, id));
+            if (!row) throw new Error('the category is not in the list');
+            // (the list only has the English name)
+            const form = await ctx.client.readForm(`${SA_PATHS.productCategories}/edit/${enc(id)}`, 'Name.EN');
+            if (!sameId(formValue(form, 'SelfServiceCategoryGUID'), id)) throw new Error('HelloID\'s page is of another category');
+            const names = SA_LANGUAGES.map(l => [l, formValue(form, `Name.${l}`)]);
+            if (names.some(([, name]) => typeof name !== 'string')) throw new Error('HelloID\'s page of the category does not have the fields that are expected');
+            return { ...row, Name: Object.fromEntries(names) };
+        },
+        // (a name that a file doesn't have at all stays as it is: exports of 2026-11-30.3 only have the English one)
+        plan: async ({ item, current }) => ({ was: categoryShape(current), wanted: categoryShape({ ...item,
+            Name: Object.fromEntries(SA_LANGUAGES.map(l => [l, item.Name?.[l] ?? current?.Name?.[l] ?? ''])) }) }),
+        async save({ wanted, current, ctx }) {
+            const id = current?.SelfServiceCategoryGUID;
+            const before = await ctx.list('productCategories');
+            const form = await ctx.client.readForm(id ? `${SA_PATHS.productCategories}/edit/${enc(id)}` : `${SA_PATHS.productCategories}/create`, 'Name.EN');
+            if (id && !sameId(formValue(form, 'SelfServiceCategoryGUID'), id)) throw new Error('HelloID\'s page is of another category');
+            Object.entries(wanted).filter(([name]) => formValue(form, name) !== undefined || nonEmpty(wanted[name]))
+                .forEach(([name, value]) => setFormValue(form, name, value));
+            await ctx.client.sendForm(form);
+            ctx.forget('productCategories');
+            return id ?? newIdOf(PRODUCT_CATEGORY_IMPORT, ctx, null, before, wanted['Name.EN'] || Object.values(wanted).find(isFilled));
+        },
+    });
+
+    // Categories of applications: also a form; those of HelloID itself
+    // can't be changed
+    const APPLICATION_CATEGORY_FIELDS = [...SA_LANGUAGES.map(l => `Name${l}`), 'Color', 'option0', 'option1'];
+    const APPLICATION_CATEGORY_IMPORT = saImport({
+        contents: 'saApplicationCategory', name: 'application category', plural: 'Application categories', forgets: ['applicationCategories'],
+        list: (ctx) => ctx.list('applicationCategories'),
+        idOf: (c) => c?.ApplicationCategoryGUID,
+        nameOf: applicationCategoryName,
+        async read(id, ctx) {
+            const row = (await ctx.list('applicationCategories')).find(c => sameId(c.ApplicationCategoryGUID, id));
+            if (!row) throw new Error('the category is not in the list');
+            if (row.IsReadOnly === true) return { ...row, fields: null };
+            const form = await ctx.client.readForm(`${SA_PATHS.applicationCategories}/Edit?ApplicationCategoryGUID=${enc(id)}`, 'NameEN');
+            if (!sameId(formValue(form, 'ApplicationCategoryGUID'), id)) throw new Error('HelloID\'s page is of another category');
+            return { ...row, fields: Object.fromEntries(APPLICATION_CATEGORY_FIELDS.map(f => [f, formValue(form, f)]).filter(([, v]) => v !== undefined)) };
+        },
+        async plan({ item, current }) {
+            const refuse = item.IsReadOnly === true || current?.IsReadOnly === true ? ['it is one of HelloID itself, which can\'t be changed']
+                : isPlainObject(item.fields) ? [] : ['the file is incomplete'];
+            return { wanted: item.fields ?? {}, was: current?.fields ?? {}, refuse };
+        },
+        async save({ wanted, current, ctx }) {
+            const id = current?.ApplicationCategoryGUID;
+            const before = await ctx.list('applicationCategories');
+            const form = await ctx.client.readForm(id ? `${SA_PATHS.applicationCategories}/Edit?ApplicationCategoryGUID=${enc(id)}`
+                : `${SA_PATHS.applicationCategories}/Add`, 'NameEN');
+            Object.entries(wanted).forEach(([name, value]) => setFormValue(form, name, value));
+            await ctx.client.sendForm(form);
+            ctx.forget('applicationCategories');
+            return id ?? newIdOf(APPLICATION_CATEGORY_IMPORT, ctx, null, before, wanted.NameEN || Object.values(wanted).find(isFilled));
+        },
+    });
+
+    // Categories of delegated forms
+    const FORM_CATEGORY_IMPORT = saImport({
+        contents: 'saDelegatedFormCategory', name: 'delegated form category', plural: 'Delegated form categories', json: true, forgets: ['formCategories'],
+        list: (ctx) => ctx.list('formCategories'),
+        idOf: (c) => c?.id,
+        nameOf: (c) => nameOfAny(c?.name),
+        async read(id, ctx) {
+            const item = await ctx.client.gateway('delegated-forms', `${SA_PATHS.formCategories}/${enc(id)}`);
+            return asExpected([item], 'the category', c => sameId(c.id, id), c => isPlainObject(c.name))[0];
+        },
+        async plan({ item, current }) {
+            const names = (c) => c && { name: Object.fromEntries(Object.entries(c.name ?? {}).filter(([, text]) => isFilled(text))) };
+            return { wanted: names(item), was: names(current) };
+        },
+        async save({ wanted, current, ctx }) {
+            const before = await ctx.list('formCategories');
+            const answer = await ctx.client.sendToGateway('delegated-forms', SA_PATHS.formCategories, 'POST',
+                { id: current?.id ?? EMPTY_ID, name: wanted.name }); // (an ID of our own: HelloID looks for that one)
+            ctx.forget('formCategories');
+            return current?.id ?? newIdOf(FORM_CATEGORY_IMPORT, ctx, answer, before, nameOfAny(wanted.name));
+        },
+    });
+
+    // Dynamic forms. Their schema is a definition, so nothing in it is
+    // masked; the data sources in it are found again by name (HelloID's
+    // own by their type). Saving makes a new version.
+    async function readDynamicForm(id, ctx) {
+        const item = await ctx.client.forms(`${SA_PATHS.dynamicForms}/${enc(id)}`);
+        return asExpected([item], 'the dynamic form', f => isGuid(f.dynamicFormGUID), f => isGuid(f.formOriginalGUID), f => isFilled(f.name),
+            f => typeof f.formSchema === 'string')[0];
+    }
+    function parseSchema(text) {
+        let schema = text;
+        if (typeof text === 'string') { try { schema = JSON.parse(text); } catch { schema = null; } }
+        if (!Array.isArray(schema) && !isPlainObject(schema)) throw new Error('its form schema could not be read');
+        return schema;
+    }
+    // Every GUID in a schema: [guid, the key it is at]
+    const schemaGuids = (value, key = '') => (Array.isArray(value) ? value.flatMap(v => schemaGuids(v, key))
+        : isPlainObject(value) ? Object.entries(value).flatMap(([k, v]) => schemaGuids(v, k)) : isGuid(value) ? [[value, key]] : []);
+    const mapSchema = (value, map) => (Array.isArray(value) ? value.map(v => mapSchema(v, map))
+        : isPlainObject(value) ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mapSchema(v, map)]))
+        : isGuid(value) ? map.get(value.toLowerCase()) ?? value : value);
+    const DATA_SOURCE_KEY = /data.?source/i;
+    const DYNAMIC_FORM_IMPORT = saImport({
+        contents: 'saDynamicForm', name: 'dynamic form', plural: 'Dynamic forms', json: true, mask: false, forgets: ['dynamicForms', 'dynamicForms in full'],
+        list: (ctx) => ctx.directory('dynamicForms'),
+        idOf: (f) => f?.formOriginalGUID,
+        nameOf: (f) => f?.name,
+        async read(id, ctx) {
+            const row = (await ctx.directory('dynamicForms')).find(f => sameId(f.formOriginalGUID, id) || sameId(f.dynamicFormGUID, id));
+            if (!row) throw new Error('the form is not in the list');
+            const { formSchema, ...item } = await readDynamicForm(row.dynamicFormGUID, ctx);
+            return { ...item, formSchema: parseSchema(formSchema) };
+        },
+        points: (f) => ({ dataSources: schemaGuids(f.formSchema).map(([id]) => id) }),
+        async plan({ data, item, current, ref }) {
+            const schema = parseSchema(item.formSchema);
+            const named = Array.isArray(data.references?.dataSources) ? data.references.dataSources : [];
+            const here = current ? new Set(schemaGuids(current.formSchema).map(([id]) => id.toLowerCase())) : new Set();
+            const map = new Map();
+            for (const [id, key] of schemaGuids(schema)) {
+                if (map.has(id.toLowerCase()) || here.has(id.toLowerCase())) continue; // (the form here has it as well)
+                if (DATA_SOURCE_KEY.test(key) || named.some(r => sameId(r?.id, id))) map.set(id.toLowerCase(), await ref('dataSources', id));
+            }
+            return { wanted: { name: item.name, formSchema: mapSchema(schema, map) },
+                was: current && { name: current.name, formSchema: current.formSchema },
+                notes: current ? ['saving makes a new version of the form'] : [] };
+        },
+        async save({ wanted, current, ctx }) {
+            const before = await ctx.directory('dynamicForms');
+            const body = { name: wanted.name, formSchema: JSON.stringify(wanted.formSchema) };
+            const answer = await ctx.client.sendToForms(SA_PATHS.dynamicForms, 'POST', !current ? body : {
+                ...pick(current, ['dynamicFormGUID', 'formOriginalGUID', 'name', 'version', 'options', 'isPendingDelete', 'isUpdated']),
+                ...body, isUpdated: true,
+            });
+            DYNAMIC_FORM_IMPORT.forgets.forEach(ctx.forget);
+            return current?.formOriginalGUID ?? newIdOf(DYNAMIC_FORM_IMPORT, ctx, answer, before, wanted.name);
+        },
+    });
+
+    // Approval workflows. Which one is the default is not changed.
+    const WORKFLOW_FIELDS = ['name', 'isEnabled', 'isDefaultEmailEnabled', 'hideApproveButtons', 'notifyRequester', 'specifyApprovers',
+        'approvalOptionSelection', 'showAnticipatedApprovers', 'requestingUserMustApprove', 'approveCommentRequired', 'denyCommentRequired',
+        'autoActionEnabled', 'autoActionUnit', 'autoActionTimerInUnits', 'autoOptionSelection', 'reminderEnabled', 'reminderTimeout'];
+    const byOrder = (a, b) => (a.order - b.order) || (a.selectorType - b.selectorType);
+    const scopeShape = (s) => ({ selectorType: s.selectorType, order: s.order, value: s.value ?? null, objectGUID: s.objectGUID ?? null });
+    const scopesOf = (w) => [...w.userAccountScopes].sort(byOrder).map(scopeShape);
+    const APPROVAL_WORKFLOW_IMPORT = saImport({
+        contents: 'saApprovalWorkflow', name: 'approval workflow', plural: 'Approval workflows', json: true, forgets: ['workflows'],
+        list: (ctx) => ctx.list('workflows'),
+        idOf: (w) => w?.approvalWorkflowGUID,
+        nameOf: (w) => w?.name,
+        async read(id, ctx) {
+            const item = await ctx.client.gateway('product', `${SA_PATHS.workflows}/${enc(id)}`);
+            return asExpected([item], 'the approval workflow', w => sameId(w.approvalWorkflowGUID, id), w => Array.isArray(w.userAccountScopes),
+                w => w.userAccountScopes.every(s => isPlainObject(s) && Number.isInteger(s.selectorType) && Number.isInteger(s.order)))[0];
+        },
+        points: (w) => ({ groups: w.userAccountScopes.map(s => s.objectGUID) }),
+        async plan({ data, item, current, ref }) {
+            const refuse = WORKFLOW_FIELDS.filter(key => !(key in item)).map(key => `the file does not have its ${key}`);
+            if (!Array.isArray(item.userAccountScopes) || !item.userAccountScopes.every(isPlainObject)) throw new Error('the file does not have its approvers');
+            const scopes = scopesOf(item);
+            for (const scope of scopes) {
+                if (isGuid(scope.objectGUID) && (data.references?.groups ?? []).some(r => sameId(r?.id, scope.objectGUID))) {
+                    scope.objectGUID = await ref('groups', scope.objectGUID);
+                } else if ((nonEmpty(scope.objectGUID) || nonEmpty(scope.value)) && !sameEnvironment(data)) {
+                    refuse.push(`an approver (selector ${scope.selectorType}) is a user, or a value, that only means something in the other environment`);
+                }
+            }
+            if (item.userAccountScopes.some(s => s.corrupted === true)) refuse.push('HelloID says that one of its approvers is corrupted');
+            return {
+                wanted: { ...pick(item, WORKFLOW_FIELDS), userAccountScopes: scopes },
+                was: current && { ...pick(current, WORKFLOW_FIELDS), userAccountScopes: scopesOf(current) },
+                refuse,
+                notes: item.isDefault === true && current?.isDefault !== true ? ['it is the default one in the file; which one is the default here stays as it is'] : [],
+            };
+        },
+        async save({ wanted, current, ctx }) {
+            const before = await ctx.list('workflows');
+            const free = [...current?.userAccountScopes ?? []];
+            const scopes = wanted.userAccountScopes.map(scope => {
+                const index = free.findIndex(s => sameValue(scopeShape(s), scope)) >= 0 ? free.findIndex(s => sameValue(scopeShape(s), scope))
+                    : free.findIndex(s => s.order === scope.order && s.selectorType === scope.selectorType);
+                const own = index >= 0 ? free.splice(index, 1)[0] : null;
+                const { selectorType, order, value, objectGUID } = scope;
+                return own ? { id: own.id, selectorType, order, value, objectGUID, corrupted: false }
+                    : value === null && objectGUID === null ? { selectorType, order } : { selectorType, order, value, objectGUID };
+            });
+            const answer = await ctx.client.sendToGateway('product', SA_PATHS.workflows, 'POST', {
+                approvalWorkflowGUID: current?.approvalWorkflowGUID ?? crypto.randomUUID(),
+                ...pick(wanted, WORKFLOW_FIELDS),
+                isDefault: current?.isDefault === true,
+                userAccountScopes: scopes,
+            });
+            ctx.forget('workflows');
+            return current?.approvalWorkflowGUID ?? newIdOf(APPROVAL_WORKFLOW_IMPORT, ctx, answer, before, wanted.name);
+        },
+    });
+
+    // PowerShell scripts: a form, which also has the script. New ones
+    // start disabled.
+    const SCRIPT_FIELDS = ['Name', 'Description', 'Enabled', 'Script'];
+    const SCRIPT_IMPORT = saImport({
+        contents: 'saPowerShellScript', name: 'PowerShell script', plural: 'PowerShell scripts', mask: false, forgets: ['powerShell'],
+        list: (ctx) => ctx.list('powerShell'),
+        idOf: (s) => s?.PowerShellGUID,
+        nameOf: (s) => s?.Name,
+        async read(id, ctx) {
+            const row = (await ctx.list('powerShell')).find(s => sameId(s.PowerShellGUID, id));
+            if (!row) throw new Error('the script is not in the list');
+            const form = await ctx.client.readForm(`${SA_PATHS.powerShell}/Edit?PowerShellGUID=${enc(id)}`, 'Script');
+            if (!sameId(formValue(form, 'PowerShellGUID'), id)) throw new Error('HelloID\'s page is of another script');
+            const fields = { ...Object.fromEntries(SCRIPT_FIELDS.map(f => [f, formValue(form, f)])), Script: formValue(form, 'Script') || form.editor };
+            if (Object.values(fields).some(v => v === undefined)) throw new Error('HelloID\'s page of the script does not have the fields that are expected');
+            return { PowerShellGUID: row.PowerShellGUID, T4eScript: row.T4eScript ?? null, ...fields };
+        },
+        async plan({ item, current }) {
+            const shape = (s) => s && { ...pick(s, SCRIPT_FIELDS), Script: String(s.Script ?? '').replace(/\r\n?/g, '\n') };
+            return {
+                wanted: { ...shape(item), Enabled: current ? item.Enabled === true : false }, was: shape(current),
+                refuse: [...(typeof item.Script === 'string' ? [] : ['the file does not have the script']),
+                    ...(item.T4eScript === true || current?.T4eScript === true ? ['it is one of HelloID itself'] : []),
+                    ...(current && !isFilled(item.Script) && isFilled(current.Script)
+                        ? ['its script is empty in the file (exports of 2026-11-30.3 are), and not here'] : [])],
+                isNew: 'disabled',
+                notes: ['what is on its Variables tab is not in the file'],
+            };
+        },
+        async save({ wanted, current, ctx }) {
+            const id = current?.PowerShellGUID;
+            const before = await ctx.list('powerShell');
+            const form = await ctx.client.readForm(id ? `${SA_PATHS.powerShell}/Edit?PowerShellGUID=${enc(id)}` : `${SA_PATHS.powerShell}/create`, 'Script');
+            SCRIPT_FIELDS.forEach(name => setFormValue(form, name, wanted[name] ?? ''));
+            await ctx.client.sendForm(form);
+            ctx.forget('powerShell');
+            return id ?? newIdOf(SCRIPT_IMPORT, ctx, null, before, wanted.Name);
+        },
+    });
+
+    // Products: found by GUID, else by their code (SKU), which can't be
+    // changed. What HelloID's page sends for segregation, forms, old-style
+    // actions and the variables of actions is not known, so a product with
+    // those is not written: a wrong guess could take them away. New ones
+    // are Disabled.
+    const PRODUCT_FIELDS = ['name', 'description', 'approvalWorkflowGUID', 'agentPoolGUID', 'showPrice', 'price', 'code', 'visibility',
+        'requestCommentOption', 'hasRiskFactor', 'multipleRequestOption', 'icon', 'faIcon', 'useFaIcon', 'categories', 'returnOnUserDisable',
+        'limitType', 'allowManagerOverrideForTimeLimit'];
+    const PRODUCT_UPDATE_FIELDS = ['managedByGroupGUID', 'sourceIdentifier', 'maxCount', 'riskFactor'];
+    const PRODUCT_VISIBILITY_DISABLED = 0;
+    const PRODUCT_NOT_KNOWN = { segregation: 'segregation', actions: 'old-style actions', dynamicFormGUID: 'a form' };
+    const JOB_FIELDS = ['name', 'script', 'runInCloud', 'order', 'state'];
+    const orNull = (v) => (nonEmpty(v) ? v : null);
+    const jobShapes = (jobs) => jobs.map(j => ({ ...pick(j, JOB_FIELDS), includedVariableNames: orNull(j.includedVariableNames), agentPoolId: orNull(j.agentPoolId) }))
+        .sort((a, b) => (a.state - b.state) || (a.order - b.order) || String(a.name).localeCompare(String(b.name)));
+    const productShape = (p) => p && { ...pick(p, [...PRODUCT_FIELDS, ...PRODUCT_UPDATE_FIELDS]),
+        code: typeof p.code === 'string' ? p.code.trim().toUpperCase() : null, // (as HelloID stores it)
+        // (seconds; without a limit HelloID fills in one that means nothing)
+        ownershipMaxDuration: nonEmpty(p.limitType) ? p.ownershipMaxDuration ?? null : null,
+        categories: [...p.categories ?? []].sort(), groups: (p.groups ?? []).map(g => g.groupGUID).sort(), jobs: jobShapes(p.jobs ?? []),
+        // (compared, not written: see PRODUCT_NOT_KNOWN)
+        ...Object.fromEntries(['segregation', 'actions', 'dynamicFormGUID'].map(key => [key, orNull(p[key])])) };
+    const PRODUCT_IMPORT = saImport({
+        contents: 'saProduct', name: 'product', plural: 'Products', json: true, forgets: ['products'],
+        list: (ctx) => ctx.list('products'),
+        idOf: (p) => p?.selfServiceProductGUID ?? p?.selfServiceProductGuid,
+        nameOf: (p) => nameOfAny(p?.name),
+        keyOf: (p) => p?.code,
+        async keysHere(here, ctx) {
+            ctx.codes ??= new Map();
+            const read = await inBatches(here.filter(h => !ctx.codes.has(PRODUCT_IMPORT.idOf(h))), async h => [PRODUCT_IMPORT.idOf(h),
+                (await ctx.client.portal(`${SA_PATHS.products}/product/${enc(PRODUCT_IMPORT.idOf(h))}`))?.code]);
+            read.forEach(([id, code]) => ctx.codes.set(id, code));
+            return new Map(here.map(h => [h, ctx.codes.get(PRODUCT_IMPORT.idOf(h))]));
+        },
+        async read(id, ctx) {
+            const path = `${SA_PATHS.products}/product/${enc(id)}`;
+            const product = asExpected([await ctx.client.portal(path)], 'the product',
+                p => sameId(p.selfServiceProductGUID, id), p => isPlainObject(p.name), p => Array.isArray(p.categories))[0];
+            const [groups, actions, jobs] = [
+                asExpected(await saAllRows('the groups of the product', skip => ctx.client.portal(`${path}/groups?take=${SA_PAGE_SIZE}&skip=${skip}&search=`)),
+                    'the groups of the product', g => isGuid(g.groupGUID)),
+                saRowsIn(await ctx.client.portal(`/server/v2/productaction/getall/${enc(id)}`), 'the actions of the product').rows,
+                asExpected(saRowsIn(await ctx.client.gateway('product', `/service/product/api/products/${enc(id)}/jobs`), 'the actions of the product').rows,
+                    'the actions of the product', j => typeof j.script === 'string', j => Number.isInteger(j.state)),
+            ];
+            return { ...product, groups, actions, jobs };
+        },
+        points: (p) => ({ groups: [...p.groups.map(g => g.groupGUID), p.managedByGroupGUID], workflows: [p.approvalWorkflowGUID],
+            agentPools: [p.agentPoolGUID, ...p.jobs.map(j => j.agentPoolId)], productCategories: p.categories, dynamicForms: [p.dynamicFormGUID] }),
+        async plan({ item, current, ref }) {
+            if (!Array.isArray(item.categories) || !Array.isArray(item.jobs) || !Array.isArray(item.groups) || !Array.isArray(item.actions)) {
+                throw new Error('the file is incomplete');
+            }
+            const refuse = [];
+            const notes = [];
+            if (!isFilled(item.code)) refuse.push('it has no code (SKU)');
+            else if (!current && !/^[a-z0-9]+$/i.test(item.code.trim())) refuse.push('its code (SKU) has something else than letters and digits, which HelloID does not accept');
+            if (current && !sameName(item.code, current.code)) refuse.push(`its code (SKU) is "${current.code}" here: HelloID can't change that`);
+            if (item.categories.some(c => !isGuid(c))) refuse.push('its categories are not given as expected');
+            for (const [key, text] of Object.entries(PRODUCT_NOT_KNOWN)) {
+                if (nonEmpty(item[key]) || nonEmpty(current?.[key])) {
+                    refuse.push(`it has ${text}${nonEmpty(item[key]) ? '' : ' here'}, and how HelloID wants those saved is not known yet`);
+                }
+            }
+            if ([...item.jobs, ...current?.jobs ?? []].some(j => nonEmpty(j.includedVariableNames))) {
+                refuse.push('an action of it has variables, and how HelloID wants those saved is not known yet');
+            }
+            const wanted = productShape(item);
+            wanted.categories = [];
+            for (const id of item.categories) wanted.categories.push(await ref('productCategories', id));
+            wanted.categories.sort();
+            wanted.groups = [];
+            for (const group of item.groups) wanted.groups.push(await ref('groups', group.groupGUID));
+            wanted.groups.sort();
+            for (const job of wanted.jobs) job.agentPoolId = orNull(await ref('agentPools', job.agentPoolId));
+            wanted.approvalWorkflowGUID = await ref('workflows', item.approvalWorkflowGUID);
+            wanted.agentPoolGUID = await ref('agentPools', item.agentPoolGUID);
+            wanted.managedByGroupGUID = await ref('groups', item.managedByGroupGUID);
+            wanted.dynamicFormGUID = orNull(await ref('dynamicForms', item.dynamicFormGUID));
+            if (!current && item.visibility !== PRODUCT_VISIBILITY_DISABLED) {
+                wanted.visibility = PRODUCT_VISIBILITY_DISABLED;
+                notes.push(`its visibility is Disabled until you have checked it (${item.visibility} in the file)`);
+            }
+            return { wanted, was: productShape(current), refuse, notes, isNew: 'visibility Disabled' };
+        },
+        async save({ wanted, current, ctx }) {
+            const before = await ctx.list('products');
+            const path = `${SA_PATHS.products}/`;
+            const free = [...current?.jobs ?? []];
+            const jobs = wanted.jobs.map(job => {
+                const index = [free.findIndex(j => j.name === job.name && j.state === job.state), free.findIndex(j => j.state === job.state && j.order === job.order)]
+                    .find(i => i >= 0);
+                const own = index === undefined ? null : free.splice(index, 1)[0];
+                return { id: own?.id ?? null, ...pick(job, JOB_FIELDS),
+                    ...(nonEmpty(job.agentPoolId) || nonEmpty(own?.agentPoolId) ? { agentPoolId: job.agentPoolId ?? null } : {}), temporaryId: own?.temporaryId ?? crypto.randomUUID() };
+            });
+            const body = (product, list) => ({ ...pick(product, PRODUCT_FIELDS),
+                ...(nonEmpty(product.limitType) ? { ownershipMaxDuration: product.ownershipMaxDuration } : {}),
+                // (all its groups: one that is left out is taken away)
+                groups: product.groups.map(groupGUID => ({ groupGUID })), segregation: [], actions: [], jobs: list });
+            const update = (id, product, list) => ctx.client.sendToPortal(path, 'POST', { ...body(product, list), ...pick(product, PRODUCT_UPDATE_FIELDS),
+                selfServiceProductGUID: id });
+            if (current) {
+                await update(current.selfServiceProductGUID, { ...wanted, code: current.code }, jobs);
+                return current.selfServiceProductGUID;
+            }
+            const answer = await ctx.client.sendToPortal(path, 'POST', body(wanted, jobs));
+            ctx.forget('products');
+            const id = await newIdOf(PRODUCT_IMPORT, ctx, answer, before, nameOfAny(wanted.name));
+            // The rest goes with an update, as on HelloID's page
+            if (PRODUCT_UPDATE_FIELDS.some(key => nonEmpty(wanted[key]))) {
+                const made = await PRODUCT_IMPORT.read(id, ctx);
+                await update(id, { ...wanted, code: made.code }, made.jobs.map(j => ({ id: j.id ?? null, ...pick(j, JOB_FIELDS),
+                    ...(nonEmpty(j.agentPoolId) ? { agentPoolId: j.agentPoolId } : {}), temporaryId: j.temporaryId ?? null })));
+            }
+            return id;
+        },
+    });
+
+    // Delegated forms: with their access groups, categories, dynamic form
+    // and script. New ones start disabled. The dynamic form itself is not
+    // saved along (HelloID's page does, which may make a version).
+    const FORM_FIELDS = ['name', 'slug', 'isEnabled', 'hideSummary', 'icon'];
+    const DELEGATED_JOB_FIELDS = ['name', 'script', 'runInCloud', 'includedVariableNames', 'agentPoolId'];
+    const jobShape = (j) => j && { ...pick(j, DELEGATED_JOB_FIELDS), includedVariableNames: [...j.includedVariableNames ?? []].sort() };
+    const DELEGATED_FORM_IMPORT = saImport({
+        contents: 'saDelegatedForm', name: 'delegated form', plural: 'Delegated forms', json: true, forgets: ['delegatedForms'],
+        list: (ctx) => ctx.list('delegatedForms'),
+        idOf: (f) => f?.id,
+        nameOf: (f) => f?.name,
+        async read(id, ctx) {
+            const item = await ctx.client.gateway('delegated-forms', `${SA_PATHS.delegatedForms}/${enc(id)}`);
+            return asExpected([item], 'the delegated form', f => sameId(f.id, id), f => Array.isArray(f.accessGroups) && f.accessGroups.every(isGuid),
+                f => Array.isArray(f.categories) && f.categories.every(isGuid))[0];
+        },
+        points: (f) => ({ groups: f.accessGroups, formCategories: f.categories, dynamicForms: [f.dynamicFormId], agentPools: [f.job?.agentPoolId] }),
+        async plan({ item, current, ref, ctx }) {
+            const refuse = [];
+            const notes = [];
+            if (!Array.isArray(item.accessGroups) || !item.accessGroups.every(isGuid) || !Array.isArray(item.categories) || !item.categories.every(isGuid)) {
+                throw new Error('the file is incomplete (access groups or categories)');
+            }
+            if (!isPlainObject(item.job) || typeof item.job.script !== 'string') refuse.push('the file does not have its script');
+            if (current && !isPlainObject(current.job)) refuse.push('the form here has no script of its own (it has a task): that can\'t be overwritten');
+            if (nonEmpty(item.automationTaskId) || nonEmpty(current?.automationTaskId)) refuse.push('it runs a task, and tasks can\'t be imported');
+            if (!isGuid(item.dynamicFormId)) refuse.push('the file does not have its dynamic form');
+            if (isFilled(item.slug) && (await ctx.list('delegatedForms')).some(f => sameName(f.slug, item.slug) && !sameId(f.id, current?.id))) {
+                refuse.push(`another delegated form here has its identifier "${item.slug}"`);
+            }
+            const names = item.job?.includedVariableNames ?? [];
+            if (names.length) {
+                const variables = await ctx.list('variables');
+                for (const name of names.filter(n => !variables.some(v => sameName(v.name, n)))) {
+                    if (ctx.pending?.('saVariable', name)) {
+                        ctx.need?.(saProvides('saVariable', name));
+                        notes.push(`its variable "${name}" is made first`);
+                    } else {
+                        refuse.push(`its variable "${name}" is not in this HelloID environment`);
+                    }
+                }
+            }
+            const refs = async (kind, ids) => {
+                const found = [];
+                for (const id of ids) found.push(await ref(kind, id));
+                return found.sort();
+            };
+            const shape = (f) => f && { ...pick(f, FORM_FIELDS), accessGroups: [...f.accessGroups].sort(), categories: [...f.categories].sort(),
+                dynamicFormId: f.dynamicFormId, job: jobShape(f.job) };
+            const wanted = {
+                ...shape(item),
+                accessGroups: await refs('groups', item.accessGroups),
+                categories: await refs('formCategories', item.categories),
+                dynamicFormId: await ref('dynamicForms', item.dynamicFormId),
+            };
+            if (wanted.job) wanted.job.agentPoolId = await ref('agentPools', item.job.agentPoolId);
+            if (!current) wanted.isEnabled = false;
+            const was = shape(current);
+            // (the form here by the ID that others point at)
+            if (was && isGuid(was.dynamicFormId)) was.dynamicFormId = (await saReference('dynamicForms', was.dynamicFormId, {}, ctx)).id ?? was.dynamicFormId;
+            if (!current && !item.accessGroups.length) notes.push('it has no access groups');
+            return { wanted, was, refuse, notes, isNew: 'disabled' };
+        },
+        async save({ wanted, current, ctx }) {
+            const before = await ctx.list('delegatedForms');
+            const post = (body) => ctx.client.sendToGateway('delegated-forms', SA_PATHS.delegatedForms, 'POST', body);
+            const { job, ...form } = wanted;
+            const fullJob = (id) => ({ id, ...pick(job, DELEGATED_JOB_FIELDS) });
+            if (current) {
+                await post({ ...form, id: current.id, job: fullJob(current.job.id) });
+                return current.id;
+            }
+            const answer = await post({ ...form, job: pick(job, ['script', 'runInCloud']) });
+            ctx.forget('delegatedForms');
+            const id = await newIdOf(DELEGATED_FORM_IMPORT, ctx, answer, before, wanted.name);
+            // Its name, variables and agent pool go with an update, as on HelloID's page
+            const made = await DELEGATED_FORM_IMPORT.read(id, ctx);
+            const name = job.name ?? made.job?.name ?? null;
+            if (made.job?.id && !sameValue(jobShape(made.job), { ...jobShape(job), name })) {
+                await post({ ...form, id, job: { ...fullJob(made.job.id), name } });
+            }
+            return id;
+        },
+    });
+
+    // In the order of the import: what others point at comes first
+    const SA_IMPORTS = [VARIABLE_IMPORT, PRODUCT_CATEGORY_IMPORT, FORM_CATEGORY_IMPORT, APPLICATION_CATEGORY_IMPORT, DYNAMIC_FORM_IMPORT,
+        APPROVAL_WORKFLOW_IMPORT, SCRIPT_IMPORT, PRODUCT_IMPORT, DELEGATED_FORM_IMPORT];
+    // Only exported: how HelloID wants them saved is not known. One file
+    // with all of them.
+    const SA_EXPORTS = [
+        { contents: 'saDataSources', plural: 'Data sources', list: 'dataSources' },
+        { contents: 'saTasks', plural: 'Tasks', list: 'tasks' },
+        { contents: 'saSystems', plural: 'Systems', list: 'systems' },
+        { contents: 'saApplications', plural: 'Applications', list: 'applications' },
+        { contents: 'saGroups', plural: 'Groups', list: 'groups' },
+        { contents: 'saAgentPools', plural: 'Agent pools', list: 'agentPools' },
+    ];
+    const SA_NAMES = Object.fromEntries(SA_IMPORTS.map(type => [type.contents, type.name]));
+    const isSaKind = (kind) => SA_IMPORTS.some(t => t.contents === kind) || SA_EXPORTS.some(t => t.contents === kind);
+
+    // Texts that are JSON themselves (the variables of a task): masked in
+    // the JSON
+    const maskTexts = (value) => {
+        if (Array.isArray(value)) return value.map(maskTexts);
+        if (isPlainObject(value)) return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, maskTexts(v)]));
+        if (typeof value !== 'string' || !/^\s*[[{]/.test(value)) return value;
+        const parsed = parseJsonText(value, null);
+        if (!isPlainObject(parsed) && !Array.isArray(parsed)) return value;
+        const masked = maskValues(maskTexts(parsed));
+        return sameJson(masked, parsed) ? value : JSON.stringify(masked);
+    };
+    async function collectSaList(type, ctx) {
+        const rows = await ctx.list(type.list);
+        return {
+            ...exportHeader(type.contents),
+            secretsIncluded: SETTINGS.exportSecrets,
+            items: SETTINGS.exportSecrets ? rows : maskValues(maskTexts(rows)),
+        };
+    }
+
+    // Scripts with what looks like a secret in their text: that can't be
+    // masked, so the user is told which ones
+    const SECRET_IN_SCRIPT = /(secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)\w*["'\]]*\s*[=:]\s*["'][^"'$\s][^"']{3,}["']/i;
+    const scriptsWithSecrets = (value) => (Array.isArray(value) ? value.some(scriptsWithSecrets)
+        : isPlainObject(value) ? Object.entries(value).some(([key, v]) => (typeof v === 'string' && /script/i.test(key) ? SECRET_IN_SCRIPT.test(v) : scriptsWithSecrets(v)))
+        : false);
+    // What to say about an export: scripts, and variables whose name says
+    // they are a secret while they are not marked as one
+    function saNotice(files) {
+        const scripts = files.flatMap(f => (f.item ? (scriptsWithSecrets(f.item) ? [f.name] : [])
+            : (f.items ?? []).filter(scriptsWithSecrets).map(i => i.name ?? i.Name ?? KIND_LABELS[f.contents])));
+        const variables = files.filter(f => f.contents === 'saVariable' && SECRET_NAME.test(f.name) && !isMarkedSecret(f.item) && isFilled(f.item.value))
+            .map(f => f.name);
+        const partial = files.filter(f => f.couldNotRead?.length).map(f => `${f.name}: ${f.couldNotRead.join('; ')}`);
+        const list = (names) => [...new Set(names)].map(n => `\n  - ${n}`).join('');
+        return (SETTINGS.exportSecrets ? strong('\n\nThe file has the SECRETS in it.') : '') +
+            (scripts.length ? warn(`\n\nThese have a script with what may be a secret in its text, which is in the file:${list(scripts)}`) : '') +
+            (variables.length ? warn(`\n\nThese variables are not marked as a secret, so their value is in the file:${list(variables)}`) : '') +
+            (partial.length ? warn(`\n\nExported, but not in full (an import elsewhere refuses what it can't find by name):${list(partial)}`) : '');
+    }
+
+    // The parts of an export of Service Automation (see everythingParts)
+    function saParts(kinds) {
+        const ctx = saContext();
+        return [
+            ...SA_IMPORTS.map(type => ({ kind: type.contents, label: type.plural, list: async () => type.list(ctx), nameOf: type.nameOf,
+                read: (row) => type.backup(row, ctx) })),
+            ...SA_EXPORTS.map(type => ({ kind: type.contents, label: type.plural, single: true, list: async () => [type], nameOf: () => type.plural,
+                read: () => collectSaList(type, ctx) })),
+        ].filter(part => !kinds || kinds.includes(part.kind));
+    }
+
     // --- Any export file ---
     // What a file is: its "contents", or a target system export (which has
     // none); null for anything else
@@ -10503,7 +12336,28 @@
     // The order in which a batch imports: what others point at comes first
     const IMPORT_ORDER = ['targetSystem', 'sourceSystem', 'notificationSystem', 'customEvent', 'notifications', 'businessRule',
         'toxicPolicy', 'schedule', 'sourceConfiguration', 'aggregationConfiguration', 'personLifecycle', 'excludedPersons',
-        'reconciliationConfiguration'];
+        'reconciliationConfiguration', ...SA_IMPORTS.map(type => type.contents)];
+    // Files of Export-HelloID.ps1 of Service Automation come from HelloID's
+    // public API, which has another form for everything: not converted, so
+    // never imported. (Also by their kind: no kind of ours is called so.)
+    const PUBLIC_API_KINDS = ['variable', 'delegatedForm', 'delegatedFormCategory', 'dynamicForm', 'dataSource', 'product', 'productCategory',
+        'automationTask', 'group', 'agentPool'];
+    const isPublicApiFile = (data) => isPlainObject(data) && (data.source === 'publicApi' || PUBLIC_API_KINDS.includes(data.contents));
+    const itemImport = (kind) => [...ITEM_IMPORTS, ...SA_IMPORTS].find(t => t.contents === kind);
+    // The item here for one of a file: by its ID, else by its name
+    const itemHere = async (type, here, item, ctx) => (type.match ? type.match(here, item, ctx)
+        : here.find(h => type.idOf(h) && type.idOf(h) === type.idOf(item)) ??
+          here.find(h => sameText(type.nameOf(h), type.nameOf(item))) ?? null);
+    // With what its import would do (or why it can't be imported)
+    async function prepareItem(type, here, data, ctx) {
+        let match = null;
+        try {
+            match = await itemHere(type, here, type.item(data), ctx);
+        } catch (e) {
+            return { match, blocked: String(e?.message ?? e), changes: [], problems: [], notes: [] };
+        }
+        return { match, ...await type.prepare(data, match, ctx) };
+    }
     const SINGLE_IMPORTS = {
         targetSystem: (data) => importData(data),
         sourceSystem: (data) => importSourceSystemData(data),
@@ -10541,6 +12395,7 @@
         toxicPolicy: 'Toxic policies', schedule: 'Schedules', sourceConfiguration: 'Source configuration',
         aggregationConfiguration: 'Aggregation configuration', personLifecycle: 'Person lifecycle',
         excludedPersons: 'Excluded persons', reconciliationConfiguration: 'Reconciliation configuration',
+        ...Object.fromEntries([...SA_IMPORTS, ...SA_EXPORTS].map(type => [type.contents, type.plural])),
     };
 
     // --- Overwrite all (the menu, several files) ---
@@ -10631,11 +12486,9 @@
             const plans = [];
             for (const { data } of files) {
                 const item = type.item(data);
-                const match = here.find(h => type.idOf(h) && type.idOf(h) === type.idOf(item)) ??
-                    here.find(h => sameText(type.nameOf(h), type.nameOf(item))) ?? null;
                 const needs = [];
                 ctx.need = (name) => { if (name && !needs.includes(name)) needs.push(name); };
-                plans.push({ data, item, match, needs, label: `"${type.nameOf(item)}"`, ...await type.prepare(data, match, ctx) });
+                plans.push({ data, item, needs, label: `"${type.nameOf(item)}"`, ...await prepareItem(type, here, data, ctx) });
             }
             // A type HelloID allows only so many of: the user chooses for
             // each new one that has no room
@@ -10683,15 +12536,14 @@
                 return overviewEntry(result, {
                     group: KIND_LABELS[type.contents],
                     label: `${plan.label} (${how})`,
-                    provides: type.nameOf(plan.item),
+                    provides: type.provides?.(plan.item) ?? type.nameOf(plan.item),
                     needs: plan.needs,
                     backup: plan.match && !plan.blocked ? () => type.backup(plan.match, ctx) : null,
                     run: async () => {
                         const fresh = await freshCtx();
                         const hereNow = await type.list(fresh);
                         const matchNow = plan.replaces ? hereNow.find(h => type.idOf(h) === type.idOf(plan.match))
-                            : hereNow.find(h => type.idOf(h) && type.idOf(h) === type.idOf(plan.item)) ??
-                              hereNow.find(h => sameText(type.nameOf(h), type.nameOf(plan.item))) ?? null;
+                            : await itemHere(type, hereNow, plan.item, fresh);
                         const now = await type.prepare(plan.data, matchNow, fresh);
                         if (now.blocked) throw new Error(now.blocked);
                         if (matchNow && !now.changes.length) return [];
@@ -10764,7 +12616,7 @@
             nameOf: notificationNames,
             backup: (planned) => (planned.ids.length ? collectNotificationsExport(planned.ids) : null),
         }),
-        ...Object.fromEntries(ITEM_IMPORTS.map(type => [type.contents, itemsPlanner(type)])),
+        ...Object.fromEntries([...ITEM_IMPORTS, ...SA_IMPORTS].map(type => [type.contents, itemsPlanner(type)])),
         ...Object.fromEntries(SETTING_IMPORTS.map(type => [type.contents, settingPlanner(type)])),
     };
 
@@ -10889,8 +12741,12 @@
         // What this run makes, by name: what points at it is found when it is written
         const pendingNames = { system: new Set(), customEvent: new Set(), notificationSystem: new Set() };
         const pendingKind = { targetSystem: 'system', sourceSystem: 'system', notificationSystem: 'notificationSystem', customEvent: 'customEvent' };
+        SA_IMPORTS.forEach(type => {
+            pendingNames[type.contents] = new Set();
+            pendingKind[type.contents] = type.contents;
+        });
         files.forEach(({ kind, data }) => {
-            const name = kind === 'targetSystem' ? data.displayName ?? data.configuration?.displayName
+            const name = isSaKind(kind) ? itemImport(kind).nameOf(itemImport(kind).item(data)) : kind === 'targetSystem' ? data.displayName ?? data.configuration?.displayName
                 : ['sourceSystem', 'notificationSystem'].includes(kind) ? data.system?.displayName
                 : kind === 'customEvent' ? data.customEvent?.name : null;
             if (typeof name === 'string' && pendingKind[kind]) pendingNames[pendingKind[kind]].add(name.trim());
@@ -10990,6 +12846,7 @@
             await overview.finish(`Import finished: ${count('done') + count('note')} done (${count('note')} with a note), ` +
                 `${count('failed')} failed.` + (count('failed') ? error('\nSee the ❌ lines above.') : '') +
                 '\n\nNew items that can be switched on start disabled; business rules are saved as drafts. ' +
+                (kinds.some(isSaKind) ? '(Categories and approval workflows are as in the file.) ' : '') +
                 'The page reloads when you close this message.');
         } finally {
             importBatch = null;
@@ -11002,7 +12859,11 @@
     // backup file: only its parts of those kinds, the others are left out
     // without a word)
     async function importFiles(only = null) {
-        if (!gateway) throw new Error('No request of HelloID seen yet. Open a page of HelloID Provisioning, wait until it has loaded, and try again.');
+        // (Service Automation doesn't need the Provisioning API server)
+        const needsGateway = () => {
+            if (!gateway) throw new Error('No request of HelloID seen yet. Open a page of HelloID Provisioning, wait until it has loaded, and try again.');
+        };
+        if (only && !only.every(isSaKind)) needsGateway();
         const picked = await pickImportFiles();
         if (!picked) return false;
         let files = [];
@@ -11017,10 +12878,14 @@
             for (const [entryName, entry] of entries) {
                 const kind = importKind(entry);
                 const known = kind && (IMPORT_ORDER.includes(kind));
-                const items = ITEM_IMPORTS.find(t => t.contents === kind);
+                const exportOnly = SA_EXPORTS.find(t => t.contents === kind);
+                const items = itemImport(kind);
                 const settings = SETTING_IMPORTS.find(t => t.contents === kind);
                 const valid = items ? items.valid(entry) : settings ? settings.valid(entry) : SINGLE_VALID[kind]?.(entry);
-                if (backup && known && only && !only.includes(kind)) others++;
+                if (isPublicApiFile(entry)) {
+                    skipped.push(`${entryName}: made with HelloID's public API (Export-HelloID.ps1): it has another form than HelloID's own pages use, and can't be imported here`);
+                } else if (backup && (known || exportOnly) && only && !only.includes(kind)) others++;
+                else if (exportOnly) skipped.push(`${entryName}: ${exportOnly.plural.toLowerCase()} can only be exported`);
                 else if (!known) skipped.push(`${entryName}: not an export file this script knows`);
                 else if (only && !only.includes(kind)) skipped.push(`${entryName}: not ${pageKinds(only)}`);
                 else if (!valid) skipped.push(`${entryName}: the file is incomplete`);
@@ -11028,6 +12893,7 @@
             }
         }
         files = mergeNotificationFiles(files);
+        if (files.some(f => !isSaKind(f.kind))) needsGateway();
         const skippedText = skipped.length ? warn(`\n\nSkipped:\n${skipped.map(s => `  - ${s}`).join('\n')}`) : '';
         if (!files.length) {
             await showDialog('Import', (others ? `The file has no ${pageKinds(only)}.` : 'Nothing to import.') + skippedText);
@@ -11054,7 +12920,7 @@
         try {
             for (const kind of kinds) {
                 const ofKind = files.filter(f => f.kind === kind);
-                const items = ITEM_IMPORTS.find(t => t.contents === kind);
+                const items = itemImport(kind);
                 const settings = SETTING_IMPORTS.find(t => t.contents === kind);
                 const runs = items ? [() => importItems(items, ofKind)]
                     : ofKind.map(f => () => (settings ? importSetting(settings, f.data) : SINGLE_IMPORTS[kind](f.data)));
@@ -11081,7 +12947,6 @@
     // dialog first, and its button (a click on the page) opens the picker.
     GM_registerMenuCommand('Import HelloID export files…', async () => {
         try {
-            if (!gateway) throw new Error('No request of HelloID seen yet. Open a page of HelloID Provisioning, wait until it has loaded, and try again.');
             if (!await showDialog('Import HelloID export files', 'Choose the export files to import: one file, or several at once ' +
                 '(e.g. all files of an export folder). Each file goes to its own import, with its own choices and confirmation.',
             { confirm: true, confirmLabel: 'Choose files', confirmIcon: 'fa-solid fa-upload' })) return;
@@ -11141,12 +13006,19 @@
             'source system, notification system, notification, custom event, business rule, toxic policy and schedule, and ' +
             'the settings pages (source configuration, aggregation, person lifecycle, excluded persons, reconciliation).\n\n' +
             'Excluded persons are persons: the file has their personal data. ' +
-            (SETTINGS.exportSecrets ? strong('The file has the SECRETS in it (setting "Target system export: include secrets").')
-                : 'Secrets are written as "***" (setting "Target system export: include secrets").') +
+            (SETTINGS.exportSecrets ? strong('The file has the SECRETS in it (setting "Export: include secrets").')
+                : 'Secrets are written as "***" (setting "Export: include secrets").') +
             '\n\nThis may take a while; a card shows the progress. "Import HelloID export files" reads the file again.',
         { confirm: true, confirmLabel: 'Choose where to save', confirmIcon: 'fa-solid fa-download' })) return false;
 
-        const fileName = `HelloID backup - ${location.hostname} - ${isoDate()}.json`;
+        return exportParts('Export everything', `HelloID backup - ${location.hostname} - ${isoDate()}.json`, everythingParts(),
+            () => (SETTINGS.exportSecrets ? warn('\n\nThe file has the SECRETS in it.') : '') +
+                '\n\nKeep the file safe: it has the personal data of the excluded persons.');
+    }
+
+    // Parts (see everythingParts) in one file. notice(files): what to say
+    // about it when it is done.
+    async function exportParts(title, fileName, parts, notice) {
         let handle = null;
         if (typeof pageWindow.showSaveFilePicker === 'function') {
             try {
@@ -11160,8 +13032,7 @@
             }
         }
 
-        const parts = everythingParts();
-        const progress = showProgress('Export everything', [...parts.map(part => part.label), 'Save the file']);
+        const progress = showProgress(title, [...parts.map(part => part.label), 'Save the file']);
         const files = [];
         const failed = [];
         for (const [i, part] of parts.entries()) {
@@ -11216,14 +13087,90 @@
         }
         await progress.finish(`Export finished: ${files.length} item(s) in "${handle?.name ?? fileName}".` +
             (failed.length ? error(`\n\nNot in the file, as they could not be read:\n${failed.map(f => `  - ${f}`).join('\n')}`) : '') +
-            (SETTINGS.exportSecrets ? warn('\n\nThe file has the SECRETS in it.') : '') +
-            '\n\nKeep the file safe: it has the personal data of the excluded persons.');
+            notice(files));
         return true;
     }
 
     GM_registerMenuCommand('Export everything (full backup)…', () => {
         exportEverything().catch(e => { if (!e?.shown) showDialog('Export failed', error(String(e?.message ?? e))); });
     });
+
+    // --- Service Automation: export, and the buttons ---
+    // A file of its own, apart from "Export everything": it needs other
+    // rights (a Provisioning admin may not have them, and then every full
+    // backup would be incomplete), and works on any page of the portal,
+    // also where the Provisioning API server isn't known.
+    const saExportIntro = () => (SETTINGS.exportSecrets
+        ? strong('The file has the SECRETS in it: the values of secret variables (setting "Export: include secrets").')
+        : 'Secrets are written as "***" (setting "Export: include secrets"); an import keeps the value that is there, so such a ' +
+          'file can\'t bring back a changed secret.') +
+        ' Scripts and forms are text: a secret in those is always in the file.';
+
+    const exportServiceAutomation = (kinds, name) => exportParts(`Service Automation: export ${name}`,
+        `HelloID Service Automation - ${fileSafe(name)} - ${location.hostname} - ${isoDate()}.json`, saParts(kinds), saNotice);
+
+    // The menu: choose what goes in the file. (Its last button is a click
+    // on the page, so the save dialog may open.)
+    async function chooseSaExport() {
+        const answer = await chooseImport('Service Automation: export', {
+            intro: `${saExportIntro()}\n\n"Import HelloID export files" reads the file again.`,
+            groups: [
+                { title: 'What to export', items: SA_IMPORTS.map(t => ({ key: t.contents, label: t.plural })) },
+                { title: 'What can\'t be imported (a record only)', items: SA_EXPORTS.map(t => ({ key: t.contents, label: t.plural })) },
+            ],
+        });
+        if (!answer) return false;
+        const all = answer.chosen.size === SA_IMPORTS.length + SA_EXPORTS.length;
+        const only = answer.chosen.size === 1 ? KIND_LABELS[[...answer.chosen][0]] : 'selection';
+        return exportServiceAutomation([...answer.chosen], all ? 'everything' : only);
+    }
+    GM_registerMenuCommand('Service Automation: export…', () => {
+        chooseSaExport().catch(e => { if (!e?.shown) showDialog('Export failed', error(String(e?.message ?? e))); });
+    });
+
+    // Export and Import buttons on the pages of the lists, in the bottom
+    // right corner of the window (the pages are of several kinds, and of
+    // most of them we have no HTML)
+    const SA_BUTTON_PAGES = [
+        [/^\/admin\/variablelibrary\/?$/i, 'saVariable'],
+        [/^\/admin\/selfservice\/categories\/?$/i, 'saProductCategory'],
+        [/^\/admin\/delegatedforms\/categories\/?$/i, 'saDelegatedFormCategory'],
+        [/^\/admin\/applicationcategories\/?$/i, 'saApplicationCategory'],
+        [/^\/admin\/dynamicforms\/?$/i, 'saDynamicForm'],
+        [/^\/admin\/selfservice\/approvalworkflow\/?$/i, 'saApprovalWorkflow'],
+        [/^\/admin\/powershell\/?$/i, 'saPowerShellScript'],
+        [/^\/admin\/selfservice\/products\/?$/i, 'saProduct'],
+        [/^\/admin\/delegatedforms\/?$/i, 'saDelegatedForm'],
+        [/^\/admin\/datasources\/datasource\/?$/i, 'saDataSources'],
+        [/^\/admin\/automation\/?$/i, 'saTasks'],
+        [/^\/admin\/automationsystems\/?$/i, 'saSystems'],
+        [/^\/admin\/applications\/?$/i, 'saApplications'],
+        [/^\/admin\/groups?\/?$/i, 'saGroups'],
+        [/^\/admin\/agents\/pools\/?$/i, 'saAgentPools'],
+    ];
+    const SA_BUTTONS_ID = 'tm-sa-buttons';
+    function addSaButtons() {
+        const kind = pageWindow.top === pageWindow.self ? SA_BUTTON_PAGES.find(([page]) => page.test(location.pathname))?.[1] : null;
+        const present = document.getElementById(SA_BUTTONS_ID);
+        if (present && present.dataset.kind === kind) return;
+        present?.remove();
+        if (!kind || !document.body) return;
+        const name = KIND_LABELS[kind].toLowerCase();
+        const button = (icon, label, title, run) => {
+            const btn = createActionButton(icon, title, run, 'btn btn-sm btn-default');
+            btn.append(make('span', {}, ` ${label}`));
+            return btn;
+        };
+        const box = make('div', { id: SA_BUTTONS_ID },
+            button('fa-solid fa-download', 'Export', `Export all ${name} to a JSON file`, async () =>
+                await showDialog(`Export ${name}`, saExportIntro(), { confirm: true, confirmLabel: 'Choose where to save', confirmIcon: 'fa-solid fa-download' }) &&
+                exportServiceAutomation([kind], KIND_LABELS[kind])),
+            itemImport(kind) ? button('fa-solid fa-upload', 'Import', `Import ${name} from exported JSON files`, () => importFiles([kind])) : null);
+        box.dataset.kind = kind;
+        Object.assign(box.style, { position: 'fixed', right: '24px', bottom: '24px', zIndex: '1040', display: 'flex', gap: '5px',
+            boxShadow: '0 2px 8px rgba(0,0,0,.25)' });
+        document.body.appendChild(box);
+    }
 
     // An Import button on the pages of these types, in the page's header
     // (spot: where; the button is small, or "large" next to HelloID's
@@ -11563,7 +13510,9 @@
                 addNotificationButtons();
                 addSourceSystemButtons();
                 addPageImportButton();
+                addSaButtons();
                 addCloneLinks();
+                addUnmanageButtons();
                 openPendingClone();
                 addRevealButtons();
                 addGridFlagButtons();
@@ -11575,6 +13524,7 @@
                 addRuleCountFilter();
                 makeGridsResizable();
                 applyPageColumnWidths();
+                addUsageColumn();
             });
         });
         observer.observe(document.documentElement, { childList: true, subtree: true });

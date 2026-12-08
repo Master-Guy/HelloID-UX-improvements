@@ -9,7 +9,9 @@ import {
   FETCH_ALL_TAKE,
   isPlainObject,
   type PlannerEnv,
+  hasMask,
   restoreValues,
+  secretsNote,
   sameAgentSelection,
   uniqueBy,
   valuesOrDefaults,
@@ -113,9 +115,11 @@ export function sourceSystemImport(env: PlannerEnv) {
     const currentAgents = created ? [] : await fetchFromGateway(IMPORT_PATHS.agentSelection(encodeURIComponent(found.systemId))).catch(() => []);
 
     const fileValues = parseJsonText(file.scriptConfiguration, null);
+    const { scriptConfiguration: _values, ...rest } = file;
+    const others = hasMask(rest) ? { ...file, ...restoreValues(rest, current) } : file;
     const restored = isPlainObject(fileValues)
-      ? { ...file, scriptConfiguration: JSON.stringify(restoreValues(fileValues, parseJsonText(current?.scriptConfiguration, {}))) }
-      : file;
+      ? { ...others, scriptConfiguration: JSON.stringify(restoreValues(fileValues, parseJsonText(current?.scriptConfiguration, {}), { isNew: created })) }
+      : others;
     const sameBody = (part: Any, a: Any, b: Any) => (part.same ? part.same(a, b) : JSON.stringify(a ?? null) === JSON.stringify(b ?? null));
     const differs: Record<string, boolean> = Object.fromEntries(
       SOURCE_PARTS.map((part) => [part.key, created || !sameBody(part, part.of(restored), part.of(current))]),
@@ -144,6 +148,7 @@ export function sourceSystemImport(env: PlannerEnv) {
         id: found?.systemId,
         name: found?.displayName ?? name,
         lines: [created ? 'a new source system, with:' : 'overwrites:', ...chosenLabels.map((label) => `  - ${label}`)],
+        notes: [created && secretsNote([fileValues])].filter(Boolean),
       });
     }
 

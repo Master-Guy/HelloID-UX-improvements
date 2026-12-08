@@ -2,6 +2,57 @@
 
 Changes to HelloID UX improvements, newest first. Each heading is the script version that Tampermonkey shows. Versions that only changed the script's details (name, address, comments) are not listed.
 
+## 2026-12-08.1
+
+### Unmanage from a target system's audit log
+
+On the **Audit Logs** tab of a target system, the Person column has an Unmanage button. It lists what HelloID manages for that person on that system and, after you confirm, unmanages the account (with its access and permissions). This also works for persons who are no longer in the Persons list.
+
+## 2026-11-30.4
+
+### Service Automation: fixes
+
+- **PowerShell scripts** were exported without their script. Export them again: an import never overwrites a script with the empty one of such a file.
+- **Self-service categories** were exported with their English name only, and an import then removed the other languages. They are exported in full now, and a language that a file doesn't have stays as it is.
+- The names of **groups** from a directory (such as Active Directory) were missing in exports, so an import into another environment refused what uses them.
+- Making a new **delegated form category** failed, and **application categories** were not found.
+- **Products** with groups, a time limit, or an action with an agent pool can be imported. A new product with more settings than its basic ones failed halfway.
+- When HelloID refuses something with a reason, the import shows that reason.
+
+### Secrets in lists
+
+A list of secrets directly in the settings of a target system is written as `***` too.
+
+### Export-HelloID.ps1 2026-11-30.4: Service Automation, and secrets in lists
+
+`Export-HelloID.ps1` also exports Service Automation, through HelloID's public API: variables, delegated forms and their categories, dynamic forms, data sources, products and their categories, automation tasks, groups and agent pools. Give `-ApiCredential` (the API key and its secret) and name what to export with patterns, or give `-AllServiceAutomation`. `-All` includes Service Automation only with `-ApiCredential`. No admin account is needed for it, and the script only reads. Lines in scripts that look like they have a secret in them are reported by name and line number; the scripts themselves are exported as they are. The abbreviations `-D` and `-Al` no longer work, as several parameters start with them now.
+
+Secrets in lists are written as `***`, also in Provisioning exports, unless you add `-IncludeSecrets`. In lists in scripts, forms, mappings, permissions and the like, only what HelloID marks as a secret is left out.
+
+## 2026-11-30.3
+
+### Service Automation: export and import
+
+**Service Automation: export…** in the Tampermonkey menu, and **Export** and **Import** buttons on the pages of the lists, export variables, categories, dynamic forms, approval workflows, PowerShell scripts, products, delegated forms, application categories, data sources, tasks, systems, applications, groups and agent pools, and import those that can be imported. See the README for what is and isn't imported.
+
+### Secrets in lists
+
+Without **Export: include secrets**, values in lists whose name says they are a secret are now written as `***` too, also in the exports of Provisioning. Scripts, forms, mappings and permissions are not touched. An import finds the value by ID or a unique name; when it can't, the item is refused instead of emptying the secret. In a new item it is empty, and the import says which ones. A `***` is never written to HelloID: a last check refuses the request.
+
+### Last used and last requested: hidden column
+
+HelloID hid the new column when it set up its grid. It is now shown again, unless you hide it yourself.
+
+## 2026-11-30.2
+
+### Delegated forms and products: last used and last requested
+
+The list of delegated forms has a **Last used** column (the last submission of each form), and the list of products a **Last requested** column (the last request, whatever became of it). They only count what HelloID still has in its history, so they say "No activity found" or "No requests found" instead of never. If the history can't be read, the cells stay empty and their tooltip says why. The column is right before the one with the buttons, and the other columns make room for it.
+
+### Export: include secrets
+
+The setting **Target system export: include secrets** is now called **Export: include secrets**, as it holds for every export and for the backups made before an import. Your choice is kept. Without it, values that are marked as a secret are written as `***` too, also in lists.
+
 ## 2026-11-20.1
 
 ### Notification secrets in target system exports

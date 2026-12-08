@@ -230,6 +230,7 @@ export class EnvironmentSession {
   token: string | undefined;
   /** Milliseconds since 1970, from the JWT's exp. */
   tokenExpires: number | undefined;
+  /** Undefined until it is found: an environment may have no Provisioning. */
   gateway: string | undefined;
 
   constructor(environment: string, baseUrl: string, now: () => number = Date.now) {
@@ -247,8 +248,8 @@ export class EnvironmentSession {
     this.tokenExpires = tokenExpiry(token);
   }
 
-  /** Logged in: the cookies, token and gateway from a finished login. */
-  establish(cookies: Cookie[], token: string, gateway: string): void {
+  /** Logged in: the cookies, token and (when the portal names one) gateway from a finished login. */
+  establish(cookies: Cookie[], token: string, gateway: string | undefined): void {
     this.jar.replace(cookies, this.host);
     this.setToken(token);
     this.gateway = gateway;

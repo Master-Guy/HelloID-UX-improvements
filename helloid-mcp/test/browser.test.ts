@@ -30,7 +30,7 @@ function setup(gatewayUrl: string | null = null, timeoutMs = 2000) {
   const chrome = new FakeChrome();
   const clientFor = makeClientFactory(config, sessions);
   const browser = new BrowserService({ config, sessions, driver: chrome, clientFor, logger: silentLogger, pollMs: 5, timeoutMs });
-  return { config, sessions, chrome, browser };
+  return { config, sessions, chrome, browser, clientFor };
 }
 
 describe('login', () => {
@@ -114,13 +114,17 @@ describe('login', () => {
     }
   });
 
-  it('fails when no gateway is found, and forgets the half session', async () => {
-    const { chrome, browser, sessions } = setup();
+  it('logs in without a gateway when the portal names none', async () => {
+    const { chrome, browser, sessions, clientFor } = setup();
     fake.state.bootstrapGateway = 'https://cdn-only.example.test';
     try {
       chrome.onGetCookies = () => chrome.simulateLogin(fake);
-      await assert.rejects(browser.login('training'), /Set gatewayUrl for 'training'/);
-      assert.equal(sessions.get('training', fake.portalUrl).state, 'logged-out');
+      const result = await browser.login('training');
+      assert.equal(result.gateway, undefined);
+      const session = sessions.get('training', fake.portalUrl);
+      assert.ok(session.loggedIn);
+      assert.ok(session.jar.all().some((c) => c.name === SESSION_COOKIE));
+      await assert.rejects(clientFor('training').gateway({ path: '/service/test/items' }), /Refused: the provisioning gateway of 'training' was not found/);
     } finally {
       fake.state.bootstrapGateway = BOOTSTRAP_GATEWAY;
     }

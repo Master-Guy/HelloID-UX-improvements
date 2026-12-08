@@ -4,7 +4,7 @@
 //
 // Order: the list operations first, then the sets, then the unsets (each in the order given).
 
-import { isPlainObject } from '../safety.ts';
+import { ENTRY_VALUE, isPlainObject, isSecretEntry, SECRET_MASK, SECRET_NAME } from '../safety.ts';
 import { EditError, formatPath, listsChanged, parsePath, patternOf, readablePath, resolvePath, type Segment, sameValue, valuesAtPattern } from './paths.ts';
 
 type Any = any;
@@ -72,9 +72,18 @@ export interface ChangeDetail {
   newProperty: boolean;
   before: unknown;
   after: unknown;
+  /** The change is of (the value of) a secret entry: its values are never shown or audited. */
+  secretEntry: boolean;
   /** Warnings about this change (later phases add more checks here). */
   warnings: string[];
 }
+
+/** An entry that is, or becomes, a secret entry. */
+const secretOf = (...entries: unknown[]) => entries.some((entry) => isSecretEntry(entry));
+
+/** A match for a message: without the values that can be secrets. */
+const describeMatch = (match: Record<string, unknown>) =>
+  JSON.stringify(Object.fromEntries(Object.entries(match).map(([k, v]) => [k, ENTRY_VALUE.test(k) || SECRET_NAME.test(k) ? SECRET_MASK : v])));
 
 const dup = <T>(value: T): T => (value === undefined ? value : structuredClone(value));
 
@@ -182,7 +191,6 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
     const listSpec = listSpecOf(spec, pattern);
     const target = readablePath(doc, found.concrete);
     const matching = (match: Record<string, unknown>) => list.flatMap((item, index) => (itemMatches(item, match) ? [index] : []));
-    const describeMatch = (match: Record<string, unknown>) => JSON.stringify(match);
     if (change.match !== undefined && (!isPlainObject(change.match) || !Object.keys(change.match).length)) {
       throw new EditError(`${where}: match is an object with one or more keys (${listSpec.matchKeys.join(', ') || 'the keys of the item'}).`);
     }
@@ -208,7 +216,7 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
       }
       if (matching(match).length) throw new EditError(`${where}: the list has an item that matches ${describeMatch(match)} already; use op "change".`);
       list.push(value);
-      details.push({ change: 'add', path: change.path, target: `${target}[${list.length - 1}]`, newProperty: false, before: null, after: value, warnings: [] });
+      details.push({ change: 'add', path: change.path, target: `${target}[${list.length - 1}]`, newProperty: false, before: null, after: value, secretEntry: secretOf(value), warnings: [] });
       continue;
     }
     if (!change.match) {
@@ -224,7 +232,7 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
     if (change.op === 'remove') {
       if (change.value !== undefined) throw new EditError(`${where}: remove takes no value.`);
       list.splice(index, 1);
-      details.push({ change: 'remove', path: change.path, target: itemTarget, newProperty: false, before, after: null, warnings: [] });
+      details.push({ change: 'remove', path: change.path, target: itemTarget, newProperty: false, before, after: null, secretEntry: secretOf(before), warnings: [] });
       continue;
     }
     // change: an object item gets the keys of value (its other keys stay); a text or number is replaced
@@ -245,7 +253,7 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
       if (replaced.length && !change.replaceList) throw new EditError(`${where}: this replaces a list; add replaceList: true to do that.`);
     }
     list[index] = after;
-    details.push({ change: 'change', path: change.path, target: itemTarget, newProperty: false, before, after, warnings: [] });
+    details.push({ change: 'change', path: change.path, target: itemTarget, newProperty: false, before, after, secretEntry: secretOf(before, after), warnings: [] });
   }
 
   // Sets
@@ -270,6 +278,7 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
       throw new EditError(`${where}: the path does not exist.`);
     }
     const before = found.value;
+    const entry = secretOf(found.parent, before, value);
     found.parent[found.key] = value;
     details.push({
       change: 'set',
@@ -278,6 +287,7 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
       newProperty: !found.exists,
       before: found.exists ? before : null,
       after: value,
+      secretEntry: entry || secretOf(found.parent),
       warnings: found.exists ? [] : [`"${formatPath(found.concrete)}" is a new property: the export did not have it, so check its name (HelloID may ignore it).`],
     });
   }
@@ -297,8 +307,9 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
     const target = readablePath(doc, found.concrete);
     const replaced = listsChanged(found.value, undefined);
     if (replaced.length) throw new EditError(`${where}: this removes the list(s) ${replaced.join(', ')}; remove their items with list operations instead.`);
+    const entry = secretOf(found.parent, found.value);
     delete found.parent[found.key];
-    details.push({ change: 'unset', path, target, newProperty: false, before: found.value, after: null, warnings: [] });
+    details.push({ change: 'unset', path, target, newProperty: false, before: found.value, after: null, secretEntry: entry, warnings: [] });
   }
 
   // No identity changed, no list item ID made up

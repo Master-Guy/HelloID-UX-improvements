@@ -77,7 +77,7 @@ const environmentHealth = z.object({
       failedActions: check(failedActions, 'The actions with result Error in the history (helloid_list_action_history)'),
     })
     .nullable()
-    .describe('null when not logged in'),
+    .describe('null when not logged in, or without a Provisioning gateway'),
   problems: z.array(z.string()).describe('What needs attention, in short'),
 });
 type EnvironmentHealth = z.infer<typeof environmentHealth>;
@@ -172,6 +172,12 @@ export const checkHealth = defineTool({
         const state = environment.session.state;
         if (state !== 'logged-in') {
           return { environment: name, loggedIn: false, sessionState: state, checks: null, problems: [] };
+        }
+        try {
+          await environment.client.ensureGateway();
+        } catch (error) {
+          const { loggedIn, state: sessionState } = environment.session;
+          return { environment: name, loggedIn, sessionState, checks: null, problems: [errorMessage(error)] };
         }
         return { environment: name, loggedIn: true, sessionState: state, ...(await checkEnvironment(environment, call.signal)) };
       }),

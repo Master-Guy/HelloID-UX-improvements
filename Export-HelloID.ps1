@@ -4,6 +4,7 @@
     Exports the configuration of a HelloID Provisioning environment to JSON files: target and
     source systems, business rules, notifications and the settings pages. Where "HelloID UX
     improvements" has an Export button, the file is the same, so its Import button can read it.
+    With an API key, it also exports Service Automation, through the public API.
 
 .DESCRIPTION
     Logs in to the HelloID admin portal with a local admin account (/authentication/admlogin,
@@ -32,8 +33,27 @@
                                                         (personal data!)
       -ReconciliationConfiguration ReconciliationConfiguration\  the schedule, the settings per
                                                         system and the exclusions
-    -All exports everything. Without any of these, nothing is exported.
-    Secrets are written as "***", unless -IncludeSecrets is given.
+    -All exports everything of Provisioning, and with -ApiCredential Service Automation too. Without
+    any of these, nothing is exported.
+
+    Service Automation, with patterns too, is read through HelloID's public API, with -ApiCredential.
+    It needs no admin account, and the script only reads: it can't change or import anything there.
+      -Variables                   Variables\           each variable of the library
+      -DelegatedForms              DelegatedForms\      each delegated form, with its task
+      -DelegatedFormCategories     DelegatedFormCategories\
+      -DynamicForms                DynamicForms\        each dynamic form, with its fields
+      -DataSources                 DataSources\         each data source, with its script
+      -Products                    Products\            each product, with its actions
+      -ProductCategories           ProductCategories\
+      -AutomationTasks             AutomationTasks\     each task, with its variables, also disabled
+                                                        tasks
+      -Groups                      Groups\              each group, without its members and manager
+      -AgentPools                  AgentPools\
+      -AllServiceAutomation        all of these, and nothing of Provisioning
+    These files have "source": "publicApi". Directory users are not exported.
+
+    Secrets are written as "***", unless -IncludeSecrets is given. Scripts are exported as they are:
+    the script warns about lines that look like they have a secret in them.
 
 .PARAMETER Domain
     The HelloID environment, e.g. "customer.helloid.com" (with or without https://).
@@ -41,8 +61,16 @@
 .PARAMETER Credential
     The local admin account. Asked for when left out.
 
+.PARAMETER ApiCredential
+    For Service Automation: an API key as the user name, and its secret as the password. Asked for
+    when left out. Not used for Provisioning.
+
 .PARAMETER All
-    Everything: all items of every type, and every settings page.
+    Everything: all items of every type, and every settings page. Of Service Automation only when
+    -ApiCredential is given.
+
+.PARAMETER AllServiceAutomation
+    All items of every type of Service Automation.
 
 .PARAMETER OutputFolder
     Where the subfolders go. Default: the current folder.
@@ -62,6 +90,9 @@
 
 .EXAMPLE
     ./Export-HelloID.ps1 -Domain customer.helloid.com -SourceSystems * -SourceConfiguration -PersonLifecycle
+
+.EXAMPLE
+    ./Export-HelloID.ps1 -Domain customer.helloid.com -AllServiceAutomation -ApiCredential (Get-Credential)
 #>
 [CmdletBinding()]
 param(
@@ -96,11 +127,28 @@ param(
     [string] $GatewayUrl,
 
     # Rows asked for in one go from lists that come in pages
-    [int] $Take = 999999
+    [int] $Take = 999999,
+
+    # Service Automation: the API key (user name) and secret (password), and items by name.
+    # (At the end: parameters by position stay what they were)
+    [pscredential] $ApiCredential,
+
+    [string[]] $Variables,
+    [string[]] $DelegatedForms,
+    [string[]] $DelegatedFormCategories,
+    [string[]] $DynamicForms,
+    [string[]] $DataSources,
+    [string[]] $Products,
+    [string[]] $ProductCategories,
+    [string[]] $AutomationTasks,
+    [string[]] $Groups,
+    [string[]] $AgentPools,
+
+    [switch] $AllServiceAutomation
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-11-20.1'
+$ScriptVersion = '2026-11-30.4'
 $ExportedBy = "Export-HelloID.ps1 $ScriptVersion"
 
 #region Settings
@@ -290,6 +338,49 @@ $escapeId = { param($id) [uri]::EscapeDataString([string]$id) }
 #endregion Requests
 
 #region Secrets
+# Whether an object says its value is a secret (a variable): "secret" is true, or, as the admin pages
+# have variables, bit 1 of "options" is set beside its value
+$SecretEntryValue = '^(value|realValue|resolvesTo)$'
+function Test-SecretEntry($Object) {
+    if (-not (Test-PlainObject $Object)) { return $false }
+    $optionsBit = $false
+    $hasValue = $false
+    foreach ($property in $Object.PSObject.Properties) {
+        if ($property.Name -eq 'secret' -and $property.Value -is [bool] -and $property.Value) { return $true }
+        if ($property.Name -eq 'options' -and ($property.Value -is [long] -or $property.Value -is [int]) -and ($property.Value -band 1)) { $optionsBit = $true }
+        if ($property.Name -match $SecretEntryValue) { $hasValue = $true }
+    }
+    return $optionsBit -and $hasValue
+}
+
+# A list with only texts in it
+function Test-TextList($Value) { $Value -is [array] -and $Value.Count -and -not @($Value | Where-Object { $_ -isnot [string] }).Count }
+
+# In a copy of what HelloID sent, as "***": the values of the secret entries, at any depth, also in
+# lists; and, with -ByName, the texts and lists of texts whose name says they are secrets. Not for what
+# describes something (scripts, forms): the names in it are not those of values. In lists, a script or
+# a label with such a word in its name isn't a secret.
+$DefinitionName = '^(scripts|scriptConfigurationForm|formSchema|fieldGroup|templateOptions)$'
+$NotAValueName = 'script|label|title|placeholder'
+function Hide-SecretEntries($Value, [switch] $ByName, [switch] $InList) {
+    if ($Value -is [array]) {
+        foreach ($item in $Value) { Hide-SecretEntries $item -ByName:$ByName -InList }
+    }
+    elseif (Test-PlainObject $Value) {
+        $isEntry = Test-SecretEntry $Value
+        foreach ($property in $Value.PSObject.Properties) {
+            $name = $property.Name
+            $saysSo = $ByName -and $name -match $SecretName
+            $isValueName = $saysSo -and $name -notmatch $NotAValueName
+            if ($isEntry -and $name -match $SecretEntryValue -and $null -ne $property.Value -and
+                -not ($property.Value -is [string] -and $property.Value -eq '')) { $property.Value = $ExportMask }
+            elseif ($saysSo -and ($isValueName -or -not $InList) -and (Test-Filled $property.Value)) { $property.Value = $ExportMask }
+            elseif ($isValueName -and (Test-TextList $property.Value)) { $property.Value = @($property.Value | ForEach-Object { $ExportMask }) }
+            else { Hide-SecretEntries $property.Value -ByName:($ByName -and -not ($InList -and $name -match $DefinitionName)) -InList:$InList }
+        }
+    }
+}
+
 # The names of the values in scriptConfiguration that are secrets
 function Get-SecretKeys($Configuration) {
     $values = Get-Value $Configuration 'scriptConfiguration'
@@ -323,8 +414,19 @@ function Get-SettingSecretKeys($Configuration) {
     return , $pairs
 }
 
+# The parts of a configuration that describe something: the names in them are not those of values
+$MetadataGroup = 'script|form|mapping|permission|resource|threshold|correlation|migration|metadata'
 function Get-MaskedConfiguration($Configuration) {
     $masked = Copy-Json $Configuration
+    Hide-SecretEntries $masked
+    # The groups and lists that have values, also deeper than the settings below
+    foreach ($part in $masked.PSObject.Properties) {
+        if ($part.Name -ne 'scriptConfiguration' -and $part.Name -match $MetadataGroup) { continue }
+        if ($part.Name -match $SecretName -and $part.Name -notmatch $NotAValueName -and (Test-TextList $part.Value)) {
+            $part.Value = @($part.Value | ForEach-Object { $ExportMask })
+        }
+        else { Hide-SecretEntries $part.Value -ByName }
+    }
     foreach ($pair in (Get-SettingSecretKeys $Configuration)) {
         $group, $key = $pair
         $target = if ($null -ne $group) { $masked.$group } else { $masked }
@@ -352,18 +454,12 @@ function Get-SecretList($Configuration) {
 }
 
 # The values of a form with their secrets as "***", as the Export buttons do: any value whose name
-# says so (also within groups), and the password fields of the form (by a dotted key, "a.b")
+# says so (also within groups and lists), the password fields of the form (by a dotted key, "a.b"),
+# and the secret entries
 function Get-MaskedValues($Values, $Fields) {
     if ($IncludeSecrets -or -not (Test-PlainObject $Values)) { return $Values }
     $copy = Copy-Json $Values
-    $byName = {
-        param($object)
-        foreach ($property in $object.PSObject.Properties) {
-            if (Test-PlainObject $property.Value) { & $byName $property.Value }
-            elseif ($property.Name -match $SecretName -and (Test-Filled $property.Value)) { $property.Value = $ExportMask }
-        }
-    }
-    & $byName $copy
+    Hide-SecretEntries $copy -ByName
     foreach ($field in @($Fields)) {
         $key = [string](Get-Value $field 'key')
         if (-not $key -or (Get-Value (Get-Value $field 'templateOptions') 'type') -ne 'password') { continue }
@@ -797,6 +893,298 @@ function Get-SystemNames($Ids) {
 }
 #endregion Lists and files
 
+#region Public API
+# Service Automation is read through HelloID's public API (https://<Domain>/api/v1, with an API key
+# and secret). Only GET: the script can't change anything there.
+$ApiUserAgent = 'HelloID-Export-Script/1.0'   # HelloID's firewall refuses some default client names
+$ApiAttempts = 4
+$ApiRetryDelay = 2                            # seconds, doubled after each attempt
+$ApiMaximumDelay = 60
+$ApiPageSize = 1000
+
+# The lists: their path, the ID of an item, and whether they come in pages. Applications are only
+# read for their names.
+$ApiLists = @{
+    variable              = @{ Path = '/automation/variables'; Id = 'automationVariableGuid' }
+    delegatedForm         = @{ Path = '/delegatedforms'; Id = 'delegatedFormGUID'; Paged = $true }
+    delegatedFormCategory = @{ Path = '/delegatedformcategories'; Id = 'delegatedFormCategoryGuid' }
+    dynamicForm           = @{ Path = '/forms'; Id = 'formOriginalGUID'; Paged = $true }
+    dataSource            = @{ Path = '/datasource/all'; Id = 'dataSourceGUID' }
+    product               = @{ Path = '/products'; Id = 'productId'; Paged = $true }
+    productCategory       = @{ Path = '/selfservice/categories'; Id = 'selfServiceCategoryGUID' }
+    automationTask        = @{ Path = '/automationtasks?includeDisabledTasks=true'; Id = 'automationTaskGuid' }
+    group                 = @{ Path = '/groups'; Id = 'groupGuid'; Paged = $true }
+    agentPool             = @{ Path = '/agentpools'; Id = 'agentPoolGUID' }
+    application           = @{ Path = '/applications'; Id = 'applicationGUID' }
+}
+
+$EmptyGuid = '00000000-0000-0000-0000-000000000000'
+$script:ApiUnreadable = @()
+
+# The address of the API, and a client that follows no redirects (the header with the API secret
+# would go along)
+function Connect-PublicApi {
+    $uri = $null
+    if (-not [uri]::TryCreate($script:BaseUrl, [System.UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or
+        $uri.UserInfo -or $uri.PathAndQuery -ne '/' -or $uri.Fragment) {
+        throw '-Domain must be only the name of the HelloID environment, e.g. customer.helloid.com.'
+    }
+    if (-not $ApiCredential.UserName -or -not $ApiCredential.Password.Length) {
+        throw '-ApiCredential needs the API key as its user name and the API secret as its password.'
+    }
+    $script:ApiBase = $uri.GetLeftPart([System.UriPartial]::Authority) + '/api/v1'
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $handler.UseCookies = $false
+    $handler.AutomaticDecompression = [System.Net.DecompressionMethods]::All
+    $script:ApiClient = [System.Net.Http.HttpClient]::new($handler, $true)
+}
+
+# One GET: its status, text and how long HelloID asks to wait. The header is made per request, so
+# the secret isn't kept as text.
+function Send-ApiGet([string] $Url) {
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Url)
+    $response = $null
+    try {
+        $secret = [System.Net.NetworkCredential]::new('', $ApiCredential.Password).Password
+        $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Basic',
+            [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("$($ApiCredential.UserName):$secret")))
+        [void]$request.Headers.TryAddWithoutValidation('User-Agent', $ApiUserAgent)
+        [void]$request.Headers.TryAddWithoutValidation('Accept', 'application/json')
+        $response = $script:ApiClient.SendAsync($request).GetAwaiter().GetResult()
+        $retryAfter = $response.Headers.RetryAfter
+        $wait = if ($null -ne $retryAfter.Delta) { $retryAfter.Delta.TotalSeconds }
+            elseif ($null -ne $retryAfter.Date) { ($retryAfter.Date - [DateTimeOffset]::UtcNow).TotalSeconds }
+            else { $null }
+        return [PSCustomObject]@{
+            Status  = [int]$response.StatusCode
+            Content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            Wait    = $wait
+            Error   = $null
+        }
+    }
+    catch {
+        # (the cause in words: no connection, an invalid certificate, a timeout)
+        return [PSCustomObject]@{ Status = 0; Content = $null; Wait = $null; Error = $_.Exception.GetBaseException().Message }
+    }
+    finally {
+        if ($response) { $response.Dispose() }
+        $request.Dispose()
+    }
+}
+
+# A GET of the API; the answer as an object. Tried again some times when HelloID is too busy
+# (429), fails (5xx) or can't be reached.
+function Invoke-PublicApi([Parameter(Mandatory)] [string] $Path) {
+    for ($attempt = 1; ; $attempt++) {
+        $response = Send-ApiGet "$script:ApiBase$Path"
+        $temporary = $response.Status -eq 0 -or $response.Status -eq 429 -or $response.Status -ge 500
+        if (-not $temporary -or $attempt -ge $ApiAttempts) { break }
+        $delay = [Math]::Min([Math]::Max(0, ($response.Wait ?? ($ApiRetryDelay * [Math]::Pow(2, $attempt - 1)))), $ApiMaximumDelay)
+        Write-Verbose "HelloID answered $($response.Status) for GET $Path; trying again in $delay seconds"
+        Start-Sleep -Milliseconds ([int](1000 * $delay))
+    }
+    $status = $response.Status
+    if ($status -eq 0) { throw "GET $Path failed: $($response.Error)" }
+    if ($status -eq 401) { throw "HelloID answered 401 for GET ${Path}: it doesn't accept the API key and secret." }
+    if ($status -eq 403) { throw "HelloID answered 403 for GET ${Path}: the API key may not read this, or a firewall refused it." }
+    if ($status -ge 300 -and $status -lt 400) { throw "HelloID answered $status for GET ${Path}: a redirect, which is not followed. Is -Domain right?" }
+    if ($status -lt 200 -or $status -ge 300) { throw "HelloID answered $status for GET $Path" }
+    # (Not the parser's own message: it can have a part of the answer in it)
+    try { $answer = ConvertFrom-HelloIDJson $response.Content } catch { throw "The answer for GET $Path isn't JSON." }
+    return , $answer
+}
+
+# One item. HelloID answers 200 with null for an ID it doesn't know.
+function Get-ApiItem([string] $Path) {
+    $item = Invoke-PublicApi $Path
+    if (-not (Test-PlainObject $item)) { throw "HelloID has nothing for GET $Path." }
+    return $item
+}
+
+# All items of a list, read once. Some lists ignore "take", and what HelloID gives at most in one
+# go isn't known: so pages are read until the total is there, or (lists without a total) until a
+# page has nothing new.
+function Get-ApiList([string] $Type) {
+    if ($script:Cache.ContainsKey("api:$Type")) { return , $script:Cache["api:$Type"] }
+    $list = $ApiLists[$Type]
+    $found = [System.Collections.Generic.List[object]]::new()
+    if (-not $list.Paged) {
+        $answer = Invoke-PublicApi $list.Path
+        if ($answer -isnot [array]) { throw "The answer for GET $($list.Path) isn't a list." }
+        foreach ($row in $answer) { if ($null -ne $row) { $found.Add($row) } }
+    }
+    else {
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $skip = 0
+        while ($true) {
+            $answer = Invoke-PublicApi "$($list.Path)?skip=$skip&take=$ApiPageSize"
+            $total = $null
+            $rows = $answer
+            if ($answer -isnot [array]) {
+                $total = Get-Value $answer 'total'
+                $rows = Get-Value $answer 'data'
+            }
+            if ($rows -isnot [array]) { throw "The answer for GET $($list.Path) isn't a list." }
+            $new = 0
+            foreach ($row in $rows) {
+                if ($null -ne $row -and $seen.Add([string](Get-Value $row $list.Id))) { $found.Add($row); $new++ }
+            }
+            $skip += $rows.Count
+            if (-not $new -or ($null -ne $total -and $found.Count -ge $total)) { break }
+        }
+        if ($null -ne $total -and $found.Count -lt $total) {
+            $script:Failed++
+            Write-Error "GET $($list.Path) gave $($found.Count) of $total items; the export goes on with those." -ErrorAction Continue
+        }
+    }
+    $script:Cache["api:$Type"] = $found.ToArray()
+    return , $script:Cache["api:$Type"]
+}
+
+# The name of an item; a name per language: the English one, or else the first there is
+function Get-ApiName($Item) {
+    $name = Get-Value $Item 'name'
+    if (-not (Test-PlainObject $name)) { return [string]$name }
+    $english = Get-Value $name 'en'
+    if (Test-Filled $english) { return $english }
+    return [string]($name.PSObject.Properties | Where-Object { Test-Filled $_.Value } | Select-Object -First 1).Value
+}
+
+# What an item refers to, with its name: IDs are other ones in another environment. Without a name
+# when it isn't there (any more). -Name: when HelloID gave it already.
+function Add-ApiReference($Parts, [string] $Type, $Id, [string] $Name) {
+    if (-not $Id -or $Id -eq $EmptyGuid) { return }
+    $reference = [ordered]@{ type = $Type; id = $Id; name = $null }
+    if ($Name) { $reference.name = $Name }
+    elseif ($ApiLists.ContainsKey($Type)) {
+        $list = @()
+        if ($script:ApiUnreadable -notcontains $Type) {
+            try { $list = Get-ApiList $Type }
+            catch {
+                Write-Warning "Could not read the names of the items of type ${Type}: $_"
+                $script:ApiUnreadable += $Type
+            }
+        }
+        if ($script:ApiUnreadable -contains $Type -and $Parts.couldNotRead -notcontains "names ($Type)") { $Parts.couldNotRead.Add("names ($Type)") }
+        # (A product has the ID of a version of its form; the one that stays is formOriginalGUID)
+        $match = $list | Where-Object {
+            (Get-Value $_ $ApiLists[$Type].Id) -eq $Id -or ($Type -eq 'dynamicForm' -and (Get-Value $_ 'dynamicFormGUID') -eq $Id)
+        } | Select-Object -First 1
+        if ($match) {
+            $reference.name = Get-ApiName $match
+            if ($Type -eq 'dynamicForm') {
+                $reference.id = Get-Value $match 'formOriginalGUID'
+                $reference.dynamicFormGUID = Get-Value $match 'dynamicFormGUID'
+            }
+            if ($Type -eq 'product') { $reference.code = Get-Value $match 'code' }
+        }
+    }
+    if (-not ($Parts.references | Where-Object { $_.type -eq $reference.type -and $_.id -eq $reference.id })) { $Parts.references.Add($reference) }
+}
+
+# Finds the secrets in a copy of an item, and unless -IncludeSecrets writes them as "***":
+# - the values of a variable that is marked as a secret, or (it may not be) has a name that says so
+# - a text, or the texts of a list, whose name says so (not in dynamic forms: there it is the form)
+# - the fixed input of a data source whose name says so, and the default of a password field
+function Hide-ApiSecrets($Value, [string] $Path, $Found, [switch] $Form) {
+    if ($Value -is [array]) {
+        for ($i = 0; $i -lt $Value.Count; $i++) { Hide-ApiSecrets $Value[$i] "$Path[$(Get-ApiLabel $Path $Value[$i] $i)]" $Found -Form:$Form }
+        return
+    }
+    if (-not (Test-PlainObject $Value)) { return }
+    $isEntry = (Test-SecretEntry $Value) -or (-not $Form -and [string](Get-Value $Value 'name') -match $SecretName)
+    $isInput = [string](Get-Value $Value 'key') -match $SecretName
+    $isPassword = (Get-Value $Value 'type') -eq 'password' -or (Get-Value (Get-Value $Value 'templateOptions') 'type') -eq 'password'
+    foreach ($property in $Value.PSObject.Properties) {
+        $name = $property.Name
+        $at = if ($Path) { "$Path.$name" } else { $name }
+        $saysSo = -not $Form -and $name -match $SecretName
+        $isTextList = $saysSo -and (Test-TextList $property.Value)
+        $isSecret = ($isEntry -and $name -match $SecretEntryValue) -or ($isInput -and $name -eq 'predefinedValue') -or
+            ($isPassword -and $name -eq 'defaultValue') -or ($saysSo -and $property.Value -is [string]) -or $isTextList
+        if (-not $isSecret) { Hide-ApiSecrets $property.Value $at $Found -Form:$Form; continue }
+        $hasValue = $null -ne $property.Value -and -not ($property.Value -is [string] -and $property.Value -eq '')
+        $Found.Add([ordered]@{ key = $at; hasValue = $hasValue })
+        if (-not $hasValue -or $IncludeSecrets) { continue }
+        $property.Value = if ($isTextList) { @($property.Value | ForEach-Object { $ExportMask }) } else { $ExportMask }
+    }
+}
+
+# How a list item is named in a path: the items of other lists may have anything as their name
+function Get-ApiLabel([string] $Path, $Item, [int] $Index) {
+    if ($Path -match '(^|\.)variables$') { return (Get-Value $Item 'name') ?? $Index }
+    return $Index
+}
+
+# Lines that look like they have a secret in them. Scripts are free text: these are only
+# reported, by their line numbers, never with what they say.
+$InlineSecret = @(
+    '(?i)(secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\w.\-''"\]]*\s*[:=]\s*(\[\w+\]\s*)?["''](?!\s*(\$|\{\{|["'']))[^"'']{3,}["'']'
+    '(?i)(client_secret|passw(or)?d|pwd|api[-_]?key|token)=(?![$"''{%\s])[^\s;&"'']{4,}'
+    '(?i)ConvertTo-SecureString\s+(-String\s+)?["''](?![$"''])'
+    '(?i)\b(Basic|Bearer)\s+[a-z0-9+/_.=-]{16,}'
+    'eyJ[\w-]{10,}\.[\w-]{10,}\.'
+    '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+) -join '|'
+function Find-InlineSecrets($Value, [string] $Path, $Found) {
+    if ($Value -is [string]) {
+        $lines = @($Value -split '\r\n|\n|\r')
+        $hits = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match $InlineSecret) { $i + 1 } })
+        if ($hits.Count) { $Found.Add([ordered]@{ field = $Path; lines = $hits }) }
+    }
+    elseif ($Value -is [array]) {
+        for ($i = 0; $i -lt $Value.Count; $i++) { Find-InlineSecrets $Value[$i] "$Path[$(Get-ApiLabel $Path $Value[$i] $i)]" $Found }
+    }
+    elseif (Test-PlainObject $Value) {
+        foreach ($property in $Value.PSObject.Properties) {
+            Find-InlineSecrets $property.Value $(if ($Path) { "$Path.$($property.Name)" } else { $property.Name }) $Found
+        }
+    }
+}
+
+# The file of an item. "source" says the item is as the public API has it, which differs from the
+# admin pages. -Refer adds what it refers to; -LeftOut are properties about persons.
+function New-ApiExport([string] $Type, $Item, [scriptblock] $Refer, [string[]] $LeftOut, [string[]] $Notes) {
+    $parts = [PSCustomObject]@{
+        references   = [System.Collections.Generic.List[object]]::new()
+        couldNotRead = [System.Collections.Generic.List[string]]::new()
+    }
+    $copy = Copy-Json $Item
+    foreach ($property in $LeftOut) { $copy.PSObject.Properties.Remove($property) }
+    if ($Refer) { & $Refer $copy $parts }
+    $secrets = New-List
+    Hide-ApiSecrets $copy '' $secrets -Form:($Type -eq 'dynamicForm')
+    $possible = New-List
+    Find-InlineSecrets $copy '' $possible
+
+    $export = New-ExportHeader $Type -Secrets
+    $export.source = 'publicApi'
+    $export.id = Get-Value $copy $ApiLists[$Type].Id
+    $export.name = Get-ApiName $copy
+    $export[$Type] = $copy
+    $export.references = $parts.references
+    $export.secrets = $secrets
+    if ($possible.Count) {
+        $export.possibleSecrets = $possible
+        $where = ($possible | ForEach-Object { "$($_.field) line $($_.lines -join ', ')" }) -join '; '
+        Write-Warning "$Type ""$($export.name)"" may have a secret in its text, which is in the file as it is: $where"
+    }
+    if ($LeftOut) { $export.leftOut = $LeftOut }
+    if ($Notes) { $export.notes = $Notes }
+    if ($parts.couldNotRead.Count) { $export.couldNotRead = $parts.couldNotRead }
+    return $export
+}
+
+# Exports the items of a list whose name matches, each to a file of its own
+function Export-ApiItems([string] $Type, [string] $Label, [string] $Plural, [string] $Folder, [string[]] $Patterns, [scriptblock] $Build) {
+    $rows = @((Get-ApiList $Type) | Where-Object { (Get-Value $_ 'isDeleted') -ne $true })
+    $nameOfRow = { param($r) Get-ApiName $r }
+    $listId = $ApiLists[$Type].Id
+    Export-Items $Label $Folder (Select-ByName $rows $Patterns $nameOfRow $Plural) $nameOfRow { param($r) Get-Value $r $listId } $Build
+}
+#endregion Public API
+
 #region Types
 # <name> - <system ID> - <date>.json, like the Export button
 function Export-TargetSystems([string[]] $Patterns) {
@@ -1034,6 +1422,137 @@ function Export-ReconciliationConfiguration {
 }
 #endregion Types
 
+#region Service Automation types
+# Each variable of the library: HelloID's own and those that were made
+function Export-Variables([string[]] $Patterns) {
+    Export-ApiItems 'variable' 'Variable' 'Variables' 'Variables' $Patterns { param($row) New-ApiExport 'variable' $row }
+}
+
+# Each delegated form in full: the list doesn't have its task (script). Its form is named by
+# formOriginalGUID, which stays the same over the versions of the form.
+function Export-DelegatedForms([string[]] $Patterns) {
+    $refer = {
+        param($read, $parts)
+        Add-ApiReference $parts 'dynamicForm' (Get-Value $read 'dynamicFormGUID')
+        foreach ($group in (Get-Value $read 'accessGroups')) { Add-ApiReference $parts 'group' (Get-Value $group 'groupGUID') (Get-Value $group 'name') }
+        foreach ($id in (Get-Value $read 'categoryGuids')) { Add-ApiReference $parts 'delegatedFormCategory' $id }
+        Add-ApiReference $parts 'agentPool' (Get-Value (Get-Value $read 'task') 'agentPoolId')
+    }
+    Export-ApiItems 'delegatedForm' 'Delegated form' 'Delegated forms' 'DelegatedForms' $Patterns {
+        param($row)
+        New-ApiExport 'delegatedForm' (Get-ApiItem "/delegatedforms/$(& $escapeId $row.delegatedFormGUID)") $refer
+    }
+}
+
+function Export-DelegatedFormCategories([string[]] $Patterns) {
+    Export-ApiItems 'delegatedFormCategory' 'Delegated form category' 'Delegated form categories' 'DelegatedFormCategories' $Patterns {
+        param($row) New-ApiExport 'delegatedFormCategory' $row
+    }
+}
+
+# Each dynamic form, with its fields (not in the list) and the names of the data sources they use
+function Export-DynamicForms([string[]] $Patterns) {
+    $refer = {
+        param($read, $parts)
+        $known = @(try { (Get-ApiList 'dataSource') | ForEach-Object { Get-Value $_ 'dataSourceGUID' } } catch { })
+        # The property of a data source in a form is only known by examples: so also any other text
+        # that is the ID of a data source
+        $find = {
+            param($value, $name)
+            if ($value -is [string]) {
+                if ($name -match '^datasource(guid|id)$' -or $value -in $known) { Add-ApiReference $parts 'dataSource' $value }
+            }
+            elseif ($value -is [array]) { foreach ($entry in $value) { & $find $entry $name } }
+            elseif (Test-PlainObject $value) { foreach ($property in $value.PSObject.Properties) { & $find $property.Value $property.Name } }
+        }
+        & $find (Get-Value $read 'formSchema') ''
+    }
+    Export-ApiItems 'dynamicForm' 'Dynamic form' 'Dynamic forms' 'DynamicForms' $Patterns {
+        param($row)
+        New-ApiExport 'dynamicForm' (Get-ApiItem "/forms/$(& $escapeId $row.formOriginalGUID)") $refer
+    }
+}
+
+# Each data source; the list has them in full, with their scripts. Those of type 1 are HelloID's own.
+function Export-DataSources([string[]] $Patterns) {
+    $refer = { param($read, $parts) Add-ApiReference $parts 'agentPool' (Get-First $read 'agentPoolGUID', 'agentPoolId') }
+    Export-ApiItems 'dataSource' 'Data source' 'Data sources' 'DataSources' $Patterns {
+        param($row)
+        $notes = if ((Get-Value $row 'type') -eq 1) { 'Built in: every environment has it; it can''t be made.' }
+        New-ApiExport 'dataSource' $row $refer -Notes $notes
+    }
+}
+
+# Each product in full: the list doesn't have its actions
+function Export-Products([string[]] $Patterns) {
+    $refer = {
+        param($read, $parts)
+        Add-ApiReference $parts 'dynamicForm' (Get-Value (Get-Value $read 'dynamicForm') 'id')
+        foreach ($part in 'approvalWorkflow', 'agentPool') {
+            $object = Get-Value $read $part
+            Add-ApiReference $parts $part (Get-Value $object 'id') (Get-Value $object 'name')
+        }
+        $owner = Get-Value $read 'resourceOwnerGroup'
+        Add-ApiReference $parts 'group' (Get-Value $owner 'id') (Get-Value $owner 'name')
+        foreach ($group in (Get-Value $read 'accessGroups')) { Add-ApiReference $parts 'group' (Get-Value $group 'id') (Get-Value $group 'name') }
+        foreach ($category in (Get-Value $read 'categories')) {
+            Add-ApiReference $parts 'productCategory' (Get-Value $category 'id') (Get-Value $category 'name')
+        }
+        foreach ($state in 'onRequest', 'onApprove', 'onDeny', 'onReturn', 'onWithdrawn') {
+            foreach ($task in (Get-Value $read $state)) { Add-ApiReference $parts 'agentPool' (Get-Value $task 'agentPoolId') }
+        }
+    }
+    Export-ApiItems 'product' 'Product' 'Products' 'Products' $Patterns {
+        param($row)
+        New-ApiExport 'product' (Get-ApiItem "/products/$(& $escapeId $row.productId)") $refer
+    }
+}
+
+function Export-ProductCategories([string[]] $Patterns) {
+    Export-ApiItems 'productCategory' 'Product category' 'Product categories' 'ProductCategories' $Patterns {
+        param($row) New-ApiExport 'productCategory' $row
+    }
+}
+
+# Each automation task, with its variables (not in the list)
+function Export-AutomationTasks([string[]] $Patterns) {
+    $refer = {
+        param($read, $parts)
+        Add-ApiReference $parts 'agentPool' (Get-First $read 'agentPoolGUID')
+        switch (Get-Value $read 'automationContainer') {
+            2 { Add-ApiReference $parts 'product' (Get-Value $read 'objectGuid') }
+            8 { Add-ApiReference $parts 'delegatedForm' (Get-Value $read 'objectGuid') }
+        }
+    }
+    Export-ApiItems 'automationTask' 'Automation task' 'Automation tasks' 'AutomationTasks' $Patterns {
+        param($row)
+        New-ApiExport 'automationTask' (Get-ApiItem "/automationtasks/$(& $escapeId $row.automationTaskGuid)") $refer
+    }
+}
+
+# Each group, with what it is linked to, but not its members and manager: those are persons
+function Export-Groups([string[]] $Patterns) {
+    $refer = {
+        param($read, $parts)
+        foreach ($link in @(@('selfServiceProducts', 'product'), @('selfServiceCategories', 'productCategory'),
+                @('groups', 'group'), @('applications', 'application'))) {
+            foreach ($id in (Get-Value $read $link[0])) { Add-ApiReference $parts $link[1] $id }
+        }
+    }
+    Export-ApiItems 'group' 'Group' 'Groups' 'Groups' $Patterns {
+        param($row)
+        New-ApiExport 'group' (Get-ApiItem "/groups/$(& $escapeId $row.groupGuid)") $refer -LeftOut 'users', 'managedByUserGuid'
+    }
+}
+
+# Each agent pool, without who made and changed it
+function Export-AgentPools([string[]] $Patterns) {
+    Export-ApiItems 'agentPool' 'Agent pool' 'Agent pools' 'AgentPools' $Patterns {
+        param($row) New-ApiExport 'agentPool' $row -LeftOut 'creationUser', 'modifyUser'
+    }
+}
+#endregion Service Automation types
+
 #region Main
 $named = [ordered]@{
     TargetSystems              = 'Export-TargetSystems'
@@ -1052,6 +1571,18 @@ $settings = [ordered]@{
     ExcludedPersons             = 'Export-ExcludedPersons'
     ReconciliationConfiguration = 'Export-ReconciliationConfiguration'
 }
+$apiNamed = [ordered]@{
+    Variables               = 'Export-Variables'
+    DelegatedForms          = 'Export-DelegatedForms'
+    DelegatedFormCategories = 'Export-DelegatedFormCategories'
+    DynamicForms            = 'Export-DynamicForms'
+    DataSources             = 'Export-DataSources'
+    Products                = 'Export-Products'
+    ProductCategories       = 'Export-ProductCategories'
+    AutomationTasks         = 'Export-AutomationTasks'
+    Groups                  = 'Export-Groups'
+    AgentPools              = 'Export-AgentPools'
+}
 # What to export: what the parameters name, or with -All everything (a type that is given keeps
 # its own patterns)
 $patterns = [ordered]@{}
@@ -1060,30 +1591,62 @@ foreach ($name in $named.Keys) {
     if ($given) { $patterns[$name] = $given } elseif ($All) { $patterns[$name] = @('*') }
 }
 $pages = @($settings.Keys | Where-Object { $All -or (Get-Variable -Name $_ -ValueOnly) })
-if (-not $patterns.Count -and -not $pages.Count) {
+# Service Automation: what the parameters name, or with -AllServiceAutomation everything; with -All
+# only when there is an API credential
+$apiPatterns = [ordered]@{}
+foreach ($name in $apiNamed.Keys) {
+    $given = Get-Variable -Name $name -ValueOnly
+    if ($given) { $apiPatterns[$name] = $given }
+    elseif ($AllServiceAutomation -or ($All -and $ApiCredential)) { $apiPatterns[$name] = @('*') }
+}
+$provisioning = $patterns.Count -or $pages.Count
+if (-not $provisioning -and -not $apiPatterns.Count) {
     throw 'Nothing to export. Name what to export, e.g. -TargetSystems * -BusinessRules *customer*, or give -All. ' +
           "Types by name: $(($named.Keys | ForEach-Object { "-$_" }) -join ', '). " +
-          "Settings pages: $(($settings.Keys | ForEach-Object { "-$_" }) -join ', ')."
+          "Settings pages: $(($settings.Keys | ForEach-Object { "-$_" }) -join ', '). " +
+          "Service Automation (with -ApiCredential): $(($apiNamed.Keys | ForEach-Object { "-$_" }) -join ', '), or -AllServiceAutomation."
 }
 
 $script:BaseUrl = 'https://' + ($Domain.Trim() -replace '^https?://', '').TrimEnd('/')
-if (-not $Credential) { $Credential = Get-Credential -Message "Local admin account of $script:BaseUrl" }
+if ($provisioning -and -not $Credential) { $Credential = Get-Credential -Message "Local admin account of $script:BaseUrl" }
+if ($apiPatterns.Count) {
+    if (-not $ApiCredential) { $ApiCredential = Get-Credential -Message "API key (user name) and API secret (password) of $script:BaseUrl" }
+    Connect-PublicApi
+}
 if (-not (Test-Path -LiteralPath $OutputFolder)) { New-Item -ItemType Directory -Path $OutputFolder | Out-Null }
 $OutputFolder = (Resolve-Path -LiteralPath $OutputFolder).Path
 if ($IncludeSecrets) { Write-Warning 'The files will have the SECRETS in them.' }
 if ($pages -contains 'ExcludedPersons') { Write-Warning 'The file of the excluded persons has PERSONAL DATA in it.' }
 
-Connect-HelloID
-
 $script:Failed = 0
-foreach ($name in $patterns.Keys) {
-    try { & $named[$name] $patterns[$name] }
+$connected = $false
+if ($provisioning) {
+    try { Connect-HelloID; $connected = $true }
+    catch {
+        # (Service Automation doesn't need this login)
+        if (-not $apiPatterns.Count) { throw }
+        $script:Failed++
+        Write-Error "The export of Provisioning failed: $_" -ErrorAction Continue
+    }
+}
+if ($connected) {
+    foreach ($name in $patterns.Keys) {
+        try { & $named[$name] $patterns[$name] }
+        catch {
+            $script:Failed++
+            Write-Error "Export of $name failed: $_" -ErrorAction Continue
+        }
+    }
+    foreach ($name in $pages) { & $settings[$name] }
+}
+foreach ($name in $apiPatterns.Keys) {
+    try { & $apiNamed[$name] $apiPatterns[$name] }
     catch {
         $script:Failed++
         Write-Error "Export of $name failed: $_" -ErrorAction Continue
     }
 }
-foreach ($name in $pages) { & $settings[$name] }
+if ($script:ApiClient) { $script:ApiClient.Dispose() }
 Write-Progress -Activity "Export from $script:BaseUrl" -Completed
 
 if ($script:Failed) {

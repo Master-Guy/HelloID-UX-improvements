@@ -8,10 +8,10 @@
 import { randomUUID } from 'node:crypto';
 import { HelloIdHttpError, type HelloIdClient, redactTokens } from '../helloid/client.ts';
 import { IMPORT_PATHS, TAKE_ALL } from '../helloid/endpoints.ts';
-import { isPlainObject, SECRET_MASK, settingSecretKeys } from '../safety.ts';
+import { emptiedNote, hasMask, isPlainObject, refuseMasked, restoreMasked, type RestoreOptions, SECRET_MASK, secretsNote, settingSecretKeys } from '../safety.ts';
 
 export type Any = any;
-export { isPlainObject, settingSecretKeys };
+export { emptiedNote, hasMask, isPlainObject, secretsNote, settingSecretKeys };
 
 /** "***": a secret the file left out (EXPORT_MASK in the userscript). */
 export const EXPORT_MASK = SECRET_MASK;
@@ -71,6 +71,7 @@ export function clientGateway(client: HelloIdClient, signal: () => AbortSignal |
       }
     },
     async send(path, method, body) {
+      refuseMasked(body, `${method} ${path}`);
       let text: string;
       try {
         text = (await client.gateway({ method, path, body, signal: signal() })).text;
@@ -184,18 +185,12 @@ export const sameAgentSelection = (a: Any, b: Any) => {
   return keys(a) === keys(b);
 };
 
-/** Values the file left out ("***") get the value they have here, or else an empty one. */
-export function restoreValues(values: Any, current: Any): Any {
-  if (!isPlainObject(values)) return values;
-  const copy = structuredClone(values) as Any;
-  const walk = (o: Any, path: string) =>
-    Object.keys(o).forEach((key) => {
-      const at = path ? `${path}.${key}` : key;
-      if (isPlainObject(o[key])) walk(o[key], at);
-      else if (o[key] === EXPORT_MASK) o[key] = getIn(current, at) ?? '';
-    });
-  walk(copy, '');
-  return copy;
+/**
+ * Values the file left out ("***") get the value they have here. Those of something new are empty; a
+ * secret in a list of something that is here, whose item is not found, is an error (restoreMasked).
+ */
+export function restoreValues(values: Any, current: Any, options: RestoreOptions = {}): Any {
+  return isPlainObject(values) || Array.isArray(values) ? restoreMasked(structuredClone(values) as Any, current, options) : values;
 }
 
 // ---------------------------------------------------------------------------------------------

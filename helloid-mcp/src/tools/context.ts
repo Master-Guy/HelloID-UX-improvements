@@ -9,6 +9,7 @@ import type { ExportStore } from '../helloid/exports.ts';
 import type { SessionStore } from '../helloid/session.ts';
 import type { Logger } from '../log.ts';
 import type { EnvironmentLocks, PlanStore } from '../safety.ts';
+import type { ApiOptions } from '../serviceautomation/api.ts';
 
 export interface AppContext {
   config: Config;
@@ -25,6 +26,8 @@ export interface AppContext {
   /** Time between polls while waiting for an evaluation run. */
   evaluationPollMs: number;
   now: () => number;
+  /** How the public API is called (tests pass a fetch). */
+  api: ApiOptions;
   /** The client of an environment (a known name), sharing its in-memory session. */
   clientFor(environment: string): HelloIdClient;
 }

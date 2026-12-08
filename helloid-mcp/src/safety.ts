@@ -3,7 +3,7 @@
 // phases use it.
 
 import { createHash, randomUUID } from 'node:crypto';
-import type { Config, EnvironmentConfig, Mode } from './config.ts';
+import type { Area, Config, EnvironmentConfig, Mode } from './config.ts';
 
 /** A call refused by a setting. Tool results say which setting refuses it. */
 export class RefusedError extends Error {
@@ -82,6 +82,17 @@ export function requireAccess(config: Config, name: string, environment: Environ
 }
 
 /**
+ * Service Automation: the area's read flag, and for a write the area's write flag too (besides the
+ * mode, see requireAccess).
+ */
+export function requireArea(name: string, environment: EnvironmentConfig, area: Area, access: 'read' | 'write'): void {
+  const flags = access === 'write' ? ([`allowRead${area}`, `allowWrite${area}`] as const) : ([`allowRead${area}`] as const);
+  for (const flag of flags) {
+    if (!environment[flag]) throw new RefusedError(`Refused: environments.${name}.${flag} is false in config.json.`);
+  }
+}
+
+/**
  * Publishing a business rule that takes entitlements away (entitlements removed, or persons out of
  * scope) with "revoke" needs allowRevokingRulePublish. Without it, only "unmanaged".
  */
@@ -115,13 +126,224 @@ export const SECRET_MASK = '***';
 // Masking as the userscript's export does it with "include secrets" off (exportSecrets: false):
 // the password fields of a configuration form, and any value whose name says it is a secret, are
 // replaced by SECRET_MASK when they have a value. Ported from maskSecrets, listSecrets, maskValues,
-// maskNotificationSystem and maskSourceSystem.
+// maskNotificationSystem and maskSourceSystem. Besides that, a secret entry (a variable: an object
+// that says itself that its value is a secret) has its value masked, also in lists.
 
 type Json = Record<string, unknown>;
 
 export const isPlainObject = (value: unknown): value is Json =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const isFilled = (value: unknown) => typeof value === 'string' && value !== '';
+
+/** The keys of a secret entry that hold its value (resolvesTo: the value as the admin interface fills it in). */
+export const ENTRY_VALUE = /^(?:value|realValue|resolvesTo)$/i;
+
+/**
+ * Whether an object says its value is a secret: `secret` is true (the name in any case), or, as the
+ * admin interface has variables, bit 1 of `options` is set beside its value.
+ */
+export function isSecretEntry(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  let optionsBit = false;
+  let hasValue = false;
+  for (const [key, inner] of Object.entries(value)) {
+    const name = key.toLowerCase();
+    if (name === 'secret' && inner === true) return true;
+    if (name === 'options' && Number.isInteger(inner) && ((inner as number) & 1) === 1) optionsBit = true;
+    if (ENTRY_VALUE.test(key)) hasValue = true;
+  }
+  return optionsBit && hasValue;
+}
+
+/** Whether `key` is the value of a secret entry that has to be masked (empty values are not secrets). */
+export const isSecretEntryValue = (entry: unknown, key: string, value: unknown): boolean =>
+  value !== null && value !== undefined && value !== '' && ENTRY_VALUE.test(key) && isSecretEntry(entry);
+
+/** Parts of a configuration that define something (scripts, forms): the names in them are not the names of values. */
+const DEFINITIONS = /^(?:scripts|scriptConfigurationForm|formSchema|fieldGroup|templateOptions)$/i;
+/** Names that only look like the name of a secret: a script, or a text about the value. */
+const NOT_A_VALUE = /script|label|title|placeholder/i;
+
+/** Whether a value in a list is a secret by its name (a definition, a script or a label is not). */
+export const isSecretNameInList = (key: string): boolean => SECRET_NAME.test(key) && !NOT_A_VALUE.test(key);
+
+/** A list with only texts in it. */
+export const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string');
+
+/** Whether the value of `key` is a list of texts that are secrets. */
+const isSecretTextList = (key: string, value: unknown): value is string[] => isSecretNameInList(key) && isTextList(value);
+
+/**
+ * A value with its secrets masked, at any depth (the value itself when it has none). names: whether
+ * values whose name says they are secrets count; secret entries always do.
+ */
+function maskDeep(value: unknown, names: boolean, inList: boolean): unknown {
+  if (Array.isArray(value)) {
+    const masked = value.map((item) => maskDeep(item, names, true));
+    return masked.some((item, i) => item !== value[i]) ? masked : value;
+  }
+  if (!isPlainObject(value)) return value;
+  const masked: Json = { ...value };
+  let changed = false;
+  for (const [key, inner] of Object.entries(value)) {
+    let next: unknown;
+    if (isSecretEntryValue(value, key, inner)) next = SECRET_MASK;
+    else if (names && isSecretTextList(key, inner)) next = inner.map(() => SECRET_MASK);
+    else if (names && isFilled(inner) && (inList ? isSecretNameInList(key) : SECRET_NAME.test(key))) next = SECRET_MASK;
+    // (definitions in a list have no values)
+    else next = maskDeep(inner, names && !(inList && DEFINITIONS.test(key)), inList);
+    if (next === inner) continue;
+    masked[key] = next;
+    changed = true;
+  }
+  return changed ? masked : value;
+}
+
+/** An item of a list with its secrets masked: by name, and secret entries, at any depth. */
+export const maskListItem = <T>(value: T): T => maskDeep(value, true, true) as T;
+
+/** Whether a value that is exactly "***" is in `value` (see maskedPath). */
+export const hasMask = (value: unknown): boolean => maskedPath(value) !== null;
+
+/** A list in a file has a masked secret, but which item of HelloID's list it belongs to cannot be told. */
+export class SecretMatchError extends Error {
+  override name = 'SecretMatchError';
+}
+
+/** The keys with the ID of a list item (automationVariableGuid: a variable in the public API). */
+const ENTRY_ID = /^(?:id|guid|automationVariableGuid)$/i;
+const GUID = /^(?!0{8}-)[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+
+/** The IDs of a list item and its name. A GUID identifies it; a number does not (another item has it in another environment). */
+function entryIdentity(entry: unknown): { ids: string[]; guids: string[]; name: string | null } {
+  if (!isPlainObject(entry)) return { ids: [], guids: [], name: null };
+  const ids = Object.keys(entry)
+    .filter((key) => ENTRY_ID.test(key) && entry[key] !== null && entry[key] !== '')
+    .map((key) => String(entry[key]).trim().toLowerCase());
+  // (the fields of forms and the inputs of data sources have a key as their name)
+  const named = ['name', 'key'].flatMap((own) => Object.keys(entry).filter((key) => key.toLowerCase() === own && isFilled(entry[key])))[0];
+  return { ids, guids: ids.filter((id) => GUID.test(id)), name: named ? (entry[named] as string).trim() : null };
+}
+
+/**
+ * For the items of a file's list: the item of HelloID's list (`current`) each one is, by GUID, or else
+ * (another environment) by name, among the items that no other one of the file has by GUID. Never by
+ * position. undefined: a new item, or it cannot be told.
+ */
+export function listItemMatcher(items: readonly unknown[], current: unknown): (item: unknown) => unknown {
+  const here = (Array.isArray(current) ? current : []).filter(isPlainObject).map((entry) => ({ entry, ...entryIdentity(entry) }));
+  const byGuid = (item: unknown): Json | undefined => {
+    const { guids } = entryIdentity(item);
+    const found = here.filter((h) => h.guids.some((id) => guids.includes(id)));
+    return found.length === 1 ? found[0]!.entry : undefined;
+  };
+  return (item) => {
+    const { ids, name } = entryIdentity(item);
+    const found = byGuid(item);
+    if (found || name === null) return found;
+    const taken = new Set(items.map(byGuid));
+    const named = here.filter((h) => h.name === name && !taken.has(h.entry));
+    const same = items.filter((other) => entryIdentity(other).name === name && !byGuid(other));
+    if (named.length <= 1 && same.length <= 1) return named[0]?.entry;
+    // Several with the name: the one that also has the (numeric) ID
+    const both = named.filter((h) => h.ids.some((id) => ids.includes(id)));
+    return both.length === 1 ? both[0]!.entry : undefined;
+  };
+}
+
+/** How restoreMasked handles what HelloID does not have. */
+export interface RestoreOptions {
+  /** What it is for is made new: the secrets are empty. Default: there is nothing in HelloID (current). */
+  isNew?: boolean;
+  /** The names of the secrets of a new one that are empty are added to it. */
+  emptied?: string[];
+  /** The value of a missing secret. */
+  empty?: unknown;
+}
+
+/**
+ * A value of a file with every "***" in it, whatever tool wrote it and wherever it is, as it is in
+ * `current` (restoreValues in the userscript). List items are matched by listItemMatcher; a list of
+ * texts is restored as a whole. Throws SecretMatchError for a secret in a list of something that is
+ * in HelloID, when its item cannot be found there: it is never emptied.
+ */
+export function restoreMasked<T>(value: T, current: unknown, options: RestoreOptions = {}): T {
+  const { isNew = current === null || current === undefined, emptied = [], empty = '' } = options;
+  const refuse = (label: string, why: string) =>
+    new SecretMatchError(`a secret that the file left out ("${SECRET_MASK}") in the list "${label || 'values'}" ${why}`);
+  const lost = "is of an entry that can't be found here by its ID or a unique name; importing it would empty the secret";
+  const missing = (label: string, instead: unknown) => {
+    if (isNew) emptied.push(label);
+    return instead;
+  };
+  const restored = (inner: unknown, here: unknown, label: string): unknown => {
+    if (inner === SECRET_MASK) return here ?? missing(label, empty);
+    if (Array.isArray(inner)) return restoredList(inner, here, label);
+    if (!isPlainObject(inner)) return inner;
+    return Object.fromEntries(
+      Object.entries(inner).map(([key, part]) => [
+        key,
+        restored(part, isPlainObject(here) && Object.hasOwn(here, key) ? here[key] : undefined, label ? `${label}.${key}` : key),
+      ]),
+    );
+  };
+  const restoredList = (list: unknown[], here: unknown, label: string): unknown => {
+    if (list.includes(SECRET_MASK)) {
+      if (!list.every((item) => item === SECRET_MASK)) throw refuse(label, "is among other values, so which one it is can't be told");
+      if (Array.isArray(here)) return here;
+      if (!isNew) throw refuse(label, 'is not here; importing it would empty the secret');
+      return missing(label, []);
+    }
+    const match = listItemMatcher(list, here);
+    return list.map((item) => {
+      if (!hasMask(item)) return item;
+      const found = match(item);
+      if (found === undefined && !isNew) throw refuse(label, lost);
+      return restored(item, found, label);
+    });
+  };
+  return restored(value, current, '') as T;
+}
+
+/** For what is made new: which of these values the file has no secret for, as a note ('' for none). */
+export function secretsNote(values: unknown[]): string {
+  const emptied: string[] = [];
+  for (const value of values) restoreMasked(value, null, { isNew: true, emptied });
+  return emptied.length ? emptiedNote(emptied) : '';
+}
+export const emptiedNote = (emptied: string[]): string => `empty, as the file has no secrets: ${[...new Set(emptied)].join(', ')}`;
+
+/** Parts that only describe a value: a "***" there is a text. */
+const TEXT_ONLY = /^(?:templateOptions|label|title|placeholder|description)$/i;
+
+/** The path of a value that is exactly "***" in what is sent to HelloID, or null. Looks in JSON in texts too. */
+export function maskedPath(value: unknown, path = ''): string | null {
+  if (value === SECRET_MASK) return path || '(the whole body)';
+  if (typeof value === 'string' && value.includes(`"${SECRET_MASK}"`)) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return typeof parsed === 'object' ? maskedPath(parsed, path) : null;
+    } catch {
+      return null;
+    }
+  }
+  const inside: Array<[string, unknown]> = Array.isArray(value)
+    ? value.map((item, i) => [`${path}[${i}]`, item])
+    : isPlainObject(value)
+      ? Object.entries(value).filter(([key]) => !TEXT_ONLY.test(key)).map(([key, inner]) => [path ? `${path}.${key}` : key, inner])
+      : [];
+  for (const [at, inner] of inside) {
+    const found = maskedPath(inner, at);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** The last check of what is sent to HelloID: a masked secret is never written. */
+export function refuseMasked(body: unknown, what: string): void {
+  const path = maskedPath(body);
+  if (path !== null) throw new RefusedError(`Refused: ${what} would write "${SECRET_MASK}" (a masked secret) as the value of ${path}. Nothing was sent.`);
+}
 
 interface FormField {
   key?: unknown;
@@ -154,10 +376,24 @@ export function settingSecretKeys(configuration: Json): Array<[string | null, st
   ];
 }
 
-/** A target system configuration with its secrets masked. */
+/** The groups of a configuration that describe something: the names in them are not the names of values. */
+const METADATA_GROUP = /script|form|mapping|permission|resource|threshold|correlation|migration|metadata/i;
+
+/**
+ * A target system configuration with its secrets masked: the settings, the script configuration, and
+ * deeper and in lists in the parts that have values. In what describes something (METADATA_GROUP) only
+ * secret entries count.
+ */
 export function maskTargetConfiguration<T>(configuration: T): T {
   if (!isPlainObject(configuration)) return configuration;
-  const masked: Json = { ...configuration };
+  const masked: Json = Object.fromEntries(
+    Object.entries(configuration).map(([key, value]) => {
+      if (isSecretEntryValue(configuration, key, value)) return [key, SECRET_MASK];
+      const names = key === 'scriptConfiguration' || !METADATA_GROUP.test(key);
+      if (names && isSecretTextList(key, value)) return [key, value.map(() => SECRET_MASK)];
+      return [key, maskDeep(value, names, false)];
+    }),
+  );
   for (const [group, key] of settingSecretKeys(configuration)) {
     if (group) {
       const values = masked[group] as Json;
@@ -169,7 +405,7 @@ export function maskTargetConfiguration<T>(configuration: T): T {
   }
   const keys = scriptSecretKeys(configuration);
   if (keys.length) {
-    const script: Json = { ...(configuration.scriptConfiguration as Json) };
+    const script: Json = { ...(masked.scriptConfiguration as Json) };
     for (const key of keys) if (isFilled(script[key])) script[key] = SECRET_MASK;
     masked.scriptConfiguration = script;
   }
@@ -199,18 +435,13 @@ function setIn(value: Json, path: string, replacement: unknown): void {
   if (isPlainObject(parent) && last in parent) parent[last] = replacement;
 }
 
-/** The values of a form (data) with its secrets masked: the password fields of the form, and secret names. */
+/**
+ * The values of a form (data) with its secrets masked: the password fields of the form, secret names
+ * and secret entries, also in lists.
+ */
 export function maskFormValues<T>(values: T, fields: unknown): T {
   if (!isPlainObject(values)) return values;
-  const copy = structuredClone(values) as Json;
-  const byName = (o: Json) => {
-    for (const key of Object.keys(o)) {
-      const inner = o[key];
-      if (isPlainObject(inner)) byName(inner);
-      else if (SECRET_NAME.test(key) && isFilled(inner)) o[key] = SECRET_MASK;
-    }
-  };
-  byName(copy);
+  const copy = structuredClone(maskDeep(values, true, false)) as Json;
   for (const field of asFields(fields)) {
     if (field.templateOptions?.type !== 'password' || typeof field.key !== 'string' || !field.key) continue;
     if (isFilled(getIn(copy, field.key))) setIn(copy, field.key, SECRET_MASK);

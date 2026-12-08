@@ -7,7 +7,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { redactTokens } from './helloid/client.ts';
 import type { Logger } from './log.ts';
-import { SECRET_MASK, SECRET_NAME } from './safety.ts';
+import { isSecretEntryValue, SECRET_MASK, SECRET_NAME } from './safety.ts';
 
 export type AuditResult = 'ok' | 'refused' | 'error';
 
@@ -35,8 +35,8 @@ export interface AuditEntry {
 export const LARGE_STRING = 4096;
 
 /**
- * A copy of `value` that is safe to write: values whose name says they are secrets are masked,
- * JWTs are replaced, and large strings become { size, sha256 }.
+ * A copy of `value` that is safe to write: values whose name says they are secrets and the values of
+ * secret entries (isSecretEntry) are masked, JWTs are replaced, and large strings become { size, sha256 }.
  */
 export function maskForAudit(value: unknown, key?: string): unknown {
   if (key !== undefined && SECRET_NAME.test(key) && (value === null || typeof value !== 'object')) {
@@ -49,9 +49,12 @@ export function maskForAudit(value: unknown, key?: string): unknown {
     }
     return redactTokens(value);
   }
-  if (Array.isArray(value)) return value.map((item) => maskForAudit(item));
+  // (the texts in a list whose name says it has secrets are secrets)
+  if (Array.isArray(value)) return value.map((item) => maskForAudit(item, typeof item === 'string' ? key : undefined));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskForAudit(v, k)]));
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, isSecretEntryValue(value, k, v) ? SECRET_MASK : maskForAudit(v, k)]),
+    );
   }
   return value;
 }

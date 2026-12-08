@@ -306,6 +306,61 @@ describe('helloid_plan_edit', () => {
     assertNoSecrets(auditText(dir));
   });
 
+  it('never shows or audits the value of a secret entry', async () => {
+    dataA.powershellConfigurations[IDS.alpha].scriptConfiguration.entries = [
+      { name: 'hidden', value: 'old-entry-secret', secret: true },
+      { name: 'plain', value: 'old-plain', secret: false },
+    ];
+    const at = (name: string) => `configuration.scriptConfiguration.entries[name=${name}]`;
+    const planned = await edit('targetSystem', {
+      id: IDS.alpha,
+      changes: {
+        set: [{ path: `${at('hidden')}.value`, value: 'new-entry-secret' }, { path: `${at('plain')}.value`, value: 'new-plain' }],
+        lists: [{ path: 'configuration.scriptConfiguration.entries', op: 'add', value: { name: 'added', value: 'added-entry-secret', secret: true } }],
+      },
+    });
+    assert.deepEqual(planned.changes.map((c: any) => [c.change, c.after]), [
+      ['add', '{"name":"added","value":"***","secret":"***"}'],
+      ['set', '"***"'],
+      ['set', '"new-plain"'],
+    ]);
+    const changed = await edit('targetSystem', {
+      id: IDS.alpha,
+      changes: { lists: [{ path: 'configuration.scriptConfiguration.entries', op: 'change', match: { name: 'hidden' }, value: { value: 'third-entry-secret' } }] },
+    });
+    // (an edit that fails before the item is known)
+    const failed = await editRefused('targetSystem', {
+      id: IDS.alpha,
+      changes: { set: [{ path: `${at('missing')}.value`, value: 'fourth-entry-secret' }], lists: [{ path: 'configuration.scriptConfiguration.entries', op: 'remove', match: { value: 'old-entry-secret' } }] },
+    }, /no item matches/);
+    assert.match(auditText(dir), /new-plain/);
+    assert.doesNotMatch(JSON.stringify([planned, changed, failed]) + auditText(dir), /entry-secret/);
+    const applied = await applyPlan(changed.planId);
+    assert.equal(applied.failed, 0, applied.overview);
+    assert.equal(dataA.powershellConfigurations[IDS.alpha].scriptConfiguration.entries[0].value, 'third-entry-secret');
+    assert.doesNotMatch(JSON.stringify(applied) + auditText(dir), /entry-secret/);
+  });
+
+  it('an existing system: a masked secret of a list item that is not there (or of an empty list) is refused, not emptied', async () => {
+    const path = 'configuration.scriptConfiguration.entries';
+    for (const entries of [[], [{ name: 'other', value: 'other-entry-secret', secret: true }]]) {
+      dataA.powershellConfigurations[IDS.alpha].scriptConfiguration.entries = entries;
+      const result = await callTool(client, 'helloid_plan_edit', env({ kind: 'targetSystem', id: IDS.alpha, changes: { lists: [{ path, op: 'add', value: { name: 'hidden', value: '***', secret: true } }] } }));
+      const planned = result.structuredContent as any;
+      assert.ok(!planned?.planId, JSON.stringify(result));
+      assert.match(JSON.stringify(result), /importing it would empty the secret/);
+    }
+    assert.deepEqual(writes(fakeA.state.gatewayRequests), []);
+  });
+
+  it('refuses to write a masked value that nothing restores, with its path', async () => {
+    const planned = await edit('toxicCombination', { id: IDS.tx1, changes: { set: [{ path: 'policy.name', value: '***' }] } });
+    const applied = await applyPlan(planned.planId);
+    assert.equal(applied.failed, 1);
+    assert.match(applied.overview, /would write "\*\*\*" \(a masked secret\) as the value of [\w.]*name/);
+    assert.ok(!writes(fakeA.state.gatewayRequests).some((w) => w.includes('***')));
+  });
+
   it('a script change: line counts and a unified diff', async () => {
     dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'line 1\nline 2\nline 3\nline 4\nline 5' };
     const planned = await edit('targetSystem', { id: IDS.alpha, changes: { set: [{ path: 'configuration.scripts.accountCreate', value: 'line 1\nline 2\nline three\nline 4\nline 5\nline 6' }] } });

@@ -35,6 +35,7 @@ describe('config', () => {
     assert.equal(config.chrome.profileDir, 'C:\\Users\\someone\\AppData\\Local\\helloid-mcp\\chrome-profile');
     assert.equal(config.audit.dir, 'C:\\Users\\someone\\AppData\\Local\\helloid-mcp\\audit');
     assert.equal(config.environments.training?.gatewayUrl, null);
+    assert.equal(config.environments.training?.allowExportSecrets, false);
     assert.deepEqual(config.environments.training?.login, { provider: 'Microsoft', username: 'someone@example.com' });
   });
 
@@ -48,6 +49,7 @@ describe('config', () => {
     assert.equal(training.allowEvaluate, true);
     assert.equal(training.allowDelete, false);
     assert.equal(training.allowRevokingRuleDelete, false);
+    assert.equal(training.allowExportSecrets, false);
     assert.equal(training.gatewayUrl, null);
   });
 
@@ -138,6 +140,76 @@ describe('config', () => {
     assert.match(refusal(valid(environment({ provider: 3 }))), /environments\.t\.login\.provider/);
     assert.match(refusal(valid(environment({ providr: 'Local' }))), /environments\.t\.login: .*providr/);
     assert.match(refusal(valid(environment('Local'))), /environments\.t\.login/);
+  });
+
+  it('accepts every documented key', () => {
+    const everything = {
+      server: { host: '127.0.0.1', port: 3917 },
+      auth: { bearerToken: 'x'.repeat(32) },
+      chrome: { executablePath: 'C:\\chrome.exe', profileDir: 'C:\\profile', closeAfterLogin: true },
+      audit: { dir: 'C:\\audit' },
+      safety: { readOnly: false },
+      environments: {
+        t: {
+          baseUrl: 'https://a.example.test',
+          gatewayUrl: null,
+          mode: 'write',
+          allowEvaluate: true,
+          allowDelete: true,
+          allowRevokingRuleDelete: true,
+          allowRevokingRulePublish: true,
+          allowRetryActions: true,
+          allowApproveBlocked: true,
+          allowEnforce: true,
+          allowDryRun: true,
+          allowExportSecrets: true,
+          allowReadAutomation: true,
+          allowWriteAutomation: true,
+          allowReadDelegatedForms: true,
+          allowWriteDelegatedForms: true,
+          allowReadDynamicForms: true,
+          allowWriteDynamicForms: true,
+          allowReadSelfService: true,
+          allowWriteSelfService: true,
+          api: { key: 'fake-key', secret: 'fake-secret' },
+          login: { provider: 'Local', username: 'someone@fake.example.test' },
+        },
+      },
+    };
+    assert.deepEqual(parseConfig(structuredClone(everything), env), everything);
+  });
+
+  it('refuses unknown keys everywhere and names them, not their values', () => {
+    const environment = { baseUrl: 'https://a.example.test', mode: 'read' };
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ enviroments: 'hidden' }, 'enviroments'],
+      [{ server: { hostname: 'hidden' } }, 'server.hostname'],
+      [{ auth: { bearerToken: 'x'.repeat(32), bearer: 'hidden' } }, 'auth.bearer'],
+      [{ chrome: { closeafterLogin: 'hidden' } }, 'chrome.closeafterLogin'],
+      [{ audit: { directory: 'hidden' } }, 'audit.directory'],
+      [{ safety: { readonly: 'hidden' } }, 'safety.readonly'],
+      [{ environments: { t: { ...environment, allowDelte: 'hidden' } } }, 'environments.t.allowDelte'],
+      [{ environments: { t: { ...environment, api: { key: 'hidden', secret: 'hidden', user: 'hidden' } } } }, 'environments.t.api.user'],
+      [{ environments: { t: { ...environment, login: { user: 'hidden' } } } }, 'environments.t.login.user'],
+    ];
+    for (const [overrides, key] of cases) {
+      const message = refusal(valid(overrides));
+      assert.ok(message.includes(`unknown key "${key}"`), message);
+      assert.doesNotMatch(message, /hidden/);
+    }
+    assert.match(refusal(valid({ environments: { t: { ...environment, allowExportSecrets: 'yes' } } })), /environments\.t\.allowExportSecrets/);
+  });
+
+  it('wants https for the public API, and both its key and secret; flags of areas are off', () => {
+    const environment = (more: Record<string, unknown>) => valid({ environments: { t: { baseUrl: 'https://a.example.test', mode: 'read', ...more } } });
+    assert.match(refusal(environment({ baseUrl: 'http://a.example.test', api: { key: 'hidden', secret: 'hidden' } })), /environments\.t\.baseUrl: must be https when api is set/);
+    for (const api of [{ key: 'hidden' }, { key: 'hidden', secret: '' }, 'hidden']) {
+      const message = refusal(environment({ api }));
+      assert.match(message, /environments\.t\.api/);
+      assert.doesNotMatch(message, /hidden/);
+    }
+    const config = parseConfig(environment({}), env).environments.t!;
+    assert.deepEqual(Object.entries(config).filter(([key, value]) => /^allow(Read|Write)/.test(key) && value), []);
   });
 
   it('expands %VAR% and refuses unknown variables', () => {

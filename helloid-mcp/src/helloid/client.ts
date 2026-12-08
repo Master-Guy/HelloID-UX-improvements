@@ -3,6 +3,7 @@
 // within 2 minutes, and once on a 401) and the gateway origin.
 
 import type { EnvironmentConfig } from '../config.ts';
+import { RefusedError } from '../safety.ts';
 import { cachebust, PORTAL, type QueryValue, withQuery } from './endpoints.ts';
 import { type CookieJar, type EnvironmentSession, findGatewayOrigin, pickToken } from './session.ts';
 
@@ -27,6 +28,19 @@ export class SessionExpiredError extends Error {
     super(
       `The HelloID session of '${environment}' has expired${status ? ` (the portal answered ${status} for the token)` : ''}: ` +
         `call helloid_login with environment '${environment}' to log in again.`,
+    );
+  }
+}
+
+/** The portal names no Provisioning gateway: the Provisioning tools cannot be used there. */
+export class NoGatewayError extends RefusedError {
+  override name = 'NoGatewayError';
+  constructor(environment: string, status: number) {
+    super(
+      `Refused: the provisioning gateway of '${environment}' was not found (the portal answered ${status} for ` +
+        `${PORTAL.bootstrapProvisioning}), so the Provisioning tools don't work there. ` +
+        `Set gatewayUrl for '${environment}' in config.json if it does have Provisioning, e.g. https://provisioning-gateway-xx.helloid.cloud: the browser ` +
+        'DevTools show it in the requests of the Target systems page.',
     );
   }
 }
@@ -108,6 +122,7 @@ export class HelloIdClient {
   private readonly fetch: FetchLike;
   private readonly now: () => number;
   private renewing: Promise<void> | undefined;
+  private finding: Promise<void> | undefined;
 
   constructor(
     environment: string,
@@ -160,7 +175,7 @@ export class HelloIdClient {
 
   /**
    * The gateway origin: gatewayUrl from the config when set, else the first gateway URL in the
-   * portal's bootstrap of Provisioning.
+   * portal's bootstrap of Provisioning. Throws NoGatewayError when the portal names none.
    */
   async discoverGateway(): Promise<string> {
     if (this.config.gatewayUrl) return this.config.gatewayUrl;
@@ -168,19 +183,33 @@ export class HelloIdClient {
     if (this.session.token) headers.Authorization = `Bearer ${this.session.token}`;
     const response = await this.portal(PORTAL.bootstrapProvisioning, { headers });
     const gateway = response.status === 200 ? findGatewayOrigin(response.text) : undefined;
-    if (!gateway) {
-      throw new Error(
-        `The provisioning gateway of '${this.environment}' was not found (the portal answered ${response.status} for ` +
-          `${PORTAL.bootstrapProvisioning}). Set gatewayUrl for '${this.environment}' in config.json, e.g. ` +
-          'https://provisioning-gateway-xx.helloid.cloud: the browser DevTools show it in the requests of the Target systems page.',
-      );
-    }
+    if (!gateway) throw new NoGatewayError(this.environment, response.status);
     return gateway;
+  }
+
+  /**
+   * Looks the gateway up when the login did not find it (again on every call, until it is found).
+   * Throws NoGatewayError when the environment has none. Concurrent callers share one lookup.
+   */
+  async ensureGateway(): Promise<void> {
+    this.assertLoggedIn();
+    if (this.session.gateway) return;
+    this.finding ??= (async () => {
+      try {
+        if (this.tokenNeedsRenewal()) await this.renewToken();
+        const gateway = await this.discoverGateway();
+        this.assertLoggedIn(); // (not logged out meanwhile)
+        this.session.gateway = gateway;
+      } finally {
+        this.finding = undefined;
+      }
+    })();
+    await this.finding;
   }
 
   private assertLoggedIn(): void {
     if (this.session.state === 'expired') throw new SessionExpiredError(this.environment);
-    if (this.session.state !== 'logged-in' || !this.session.gateway) throw new NotLoggedInError(this.environment);
+    if (this.session.state !== 'logged-in') throw new NotLoggedInError(this.environment);
   }
 
   private tokenNeedsRenewal(): boolean {
@@ -220,10 +249,11 @@ export class HelloIdClient {
   /**
    * A request to the gateway. Renews the token first when it expires within 2 minutes, and once on
    * a 401 (then retries once). Throws HelloIdHttpError for an answer outside 200-299,
-   * SessionExpiredError when the token cannot be renewed, NotLoggedInError without a session.
+   * SessionExpiredError when the token cannot be renewed, NotLoggedInError without a session,
+   * NoGatewayError when the environment has no Provisioning gateway.
    */
   async gateway(request: GatewayRequest): Promise<HelloIdResponse> {
-    this.assertLoggedIn();
+    await this.ensureGateway();
     if (this.tokenNeedsRenewal()) await this.renewToken();
     let response = await this.sendGateway(request);
     if (response.status === 401) {

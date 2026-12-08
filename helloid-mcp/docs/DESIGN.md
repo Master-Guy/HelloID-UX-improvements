@@ -53,7 +53,7 @@ helloid-mcp/
 
 ## Configuration: one JSON file
 
-`helloid-mcp/config.json` (gitignored; add it to the root `.gitignore` together with `helloid-mcp/node_modules/` and `helloid-mcp/dist/`). `config.example.json` is committed with placeholder values. Validated with zod at start; the server refuses to start on an invalid config and says which field is wrong.
+`helloid-mcp/config.json` (gitignored; add it to the root `.gitignore` together with `helloid-mcp/node_modules/` and `helloid-mcp/dist/`). `config.example.json` is committed with placeholder values. Validated with zod at start; the server refuses to start on an invalid config and says which field is wrong. Unknown keys are refused at every level (`z.strictObject`), with a message that names the key (never its value), so a mistyped flag is not silently ignored.
 
 ```json
 {
@@ -61,7 +61,8 @@ helloid-mcp/
   "auth": { "bearerToken": "<long random secret, also given to Claude Code>" },
   "chrome": {
     "executablePath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "profileDir": "%LOCALAPPDATA%\\helloid-mcp\\chrome-profile"
+    "profileDir": "%LOCALAPPDATA%\\helloid-mcp\\chrome-profile",
+    "closeAfterLogin": true
   },
   "audit": { "dir": "%LOCALAPPDATA%\\helloid-mcp\\audit" },
   "safety": { "readOnly": false },
@@ -78,6 +79,16 @@ helloid-mcp/
       "allowApproveBlocked": false,
       "allowEnforce": false,
       "allowDryRun": false,
+      "allowExportSecrets": false,
+      "allowReadAutomation": false,
+      "allowWriteAutomation": false,
+      "allowReadDelegatedForms": false,
+      "allowWriteDelegatedForms": false,
+      "allowReadDynamicForms": false,
+      "allowWriteDynamicForms": false,
+      "allowReadSelfService": false,
+      "allowWriteSelfService": false,
+      "api": { "key": "<API key>", "secret": "<API secret>" },
       "login": { "provider": "Microsoft", "username": "someone@example.com" }
     }
   }
@@ -87,7 +98,7 @@ helloid-mcp/
 - `server.host` must be a loopback address; refuse anything else in this version.
 - `auth.bearerToken`: at least 32 characters. Compared with `crypto.timingSafeEqual`.
 - `%VAR%` in paths is expanded. Defaults: `chrome.executablePath` as above, `profileDir` and `audit.dir` as above.
-- Environments: any number (about 15 to start), keyed by a short name that is used in every tool call. `baseUrl` is the portal (each environment has its own hostname). `gatewayUrl` is optional: when null, it is discovered after login (see Session).
+- Environments: any number (about 15 to start), keyed by a short name that is used in every tool call. `baseUrl` is the portal (each environment has its own hostname). `gatewayUrl` is optional: when null, it is discovered after login (see Session). An environment without Provisioning has none.
 - `mode`: `read` (read tools only), `plan` (read + plan tools), `write` (read + plan + apply).
 - `allowEvaluate` (default true): rule evaluation and the rule persons preview are allowed whatever the mode (they change nothing in HelloID).
 - `allowDelete` (default false): the delete tools work only when true and mode is `write`.
@@ -97,7 +108,9 @@ helloid-mcp/
 - `allowApproveBlocked` (default false): approving blocked entitlement actions (`helloid_plan_approve_blocked`, `helloid_apply_approve_blocked`) works only when true and mode is `write`.
 - `allowEnforce` (default false): a full enforcement (`helloid_plan_enforcement`, `helloid_apply_enforcement`) works only when true and mode is `write`; the plan runs an evaluation, so it also needs `allowEvaluate`.
 - `allowDryRun` (default false): HelloID's dry runs of target system scripts (`helloid_dryrun_*`, see "Target system scripts") work only when true. Like `allowEvaluate` it needs no mode, and `safety.readOnly` does not switch it off (decided so for consistency: a dry run changes nothing when the script follows the dry-run rule, and the server only sends scripts the DryRun check finds nothing in). To stop dry runs, set it false.
-- `login` (optional): `{ "provider"?: string, "username"?: string }`, both optional, non-empty (trimmed); unknown keys are refused. See Chrome and login.
+- `allowExportSecrets` (default false): reserved. Validated, but no tool uses it yet: the server has no export to a local file. When it has one, the flag allows plain-text secrets in that local file only; never in a tool answer, the export resource in memory (`helloid-export://`) or the audit log.
+- `allowRead<Area>`, `allowWrite<Area>` (default false) and `api` (optional): see Service Automation.
+- `login` (optional): `{ "provider"?: string, "username"?: string }`, both optional, non-empty (trimmed). See Chrome and login.
 - `safety.readOnly` true overrides every environment to `read` (so every apply, delete, retry, approve and enforcement tool is refused). `allowEvaluate` and `allowDryRun` need no mode, so they still work.
 
 ## Callers: who may use the server
@@ -116,7 +129,7 @@ The README explains this, and how to set read tools to "allow" and apply/delete 
 
 - One shared Chrome profile for all environments (`chrome.profileDir`), separate from the user's normal Chrome profile (Chrome 136+ refuses remote debugging of the default profile). The user installs the extensions needed for the Microsoft login in it once; the README says so.
 - Launch the installed Chrome with `puppeteer-core`, `headless: false`, the profile dir, `defaultViewport: null`. Keep extensions enabled (`ignoreDefaultArgs: ['--disable-extensions']`). The debugging port listens on 127.0.0.1 only.
-- `login(env)`: open (or reuse) the Chrome window, open a tab on `<baseUrl>/`, bring the window to the front, and wait until the user has logged in. Logged in = `GET <baseUrl>/server/v2/security/token` with the tab's cookies answers 200 with a token (poll every 2 seconds, time out after 10 minutes with a clear message). Then copy that host's cookies (CDP `Storage.getCookies` / `Network.getAllCookies`, filtered on the environment's host) into the server's memory, get the token and the gateway (see Session), and report the result. Then Chrome is closed (`chrome.closeAfterLogin`, default `true`), unless a login to another environment is still waiting in it; the sessions stay in memory, and a failure to close is only logged. With `false`, the tab stays open.
+- `login(env)`: open (or reuse) the Chrome window, open a tab on `<baseUrl>/`, bring the window to the front, and wait until the user has logged in. Logged in = `GET <baseUrl>/server/v2/security/token` with the tab's cookies answers 200 with a token (poll every 2 seconds, time out after 10 minutes with a clear message). Then copy that host's cookies (CDP `Storage.getCookies` / `Network.getAllCookies`, filtered on the environment's host) into the server's memory, get the token and the gateway (see Session; when it is not found in 5 tries, one poll apart, the login succeeds without it and says so), and report the result. Then Chrome is closed (`chrome.closeAfterLogin`, default `true`), unless a login to another environment is still waiting in it; the sessions stay in memory, and a failure to close is only logged. With `false`, the tab stays open.
 - The address the login opens (`src/helloid/signin.ts`, `BrowserService.loginUrl`):
   - Without `login`: `<baseUrl>/` (unchanged; HelloID shows its sign-in page).
   - With `login.provider`: before Chrome is started, the server reads the public sign-in page with its own fetch (`GET <baseUrl>/`, redirects followed to `/Authentication/SignIn?ReturnUrl=%2F`; no cookies, no credentials) and takes the identity providers from it: every `a` element whose class list contains `sign-in-link`; name = the link's text (tags removed, entities decoded, whitespace collapsed), path = its `href` (relative, with its `returnUrl`). The configured name is matched case-insensitively after trimming, the whole name. Chrome opens `<baseUrl><path>`, so the choice page is skipped. No match: the login fails and lists the names on the page; the page cannot be read or has no providers: the login fails with the reason. Chrome is not opened in either case, and there is no fallback to the sign-in page.
@@ -132,7 +145,7 @@ The README explains this, and how to set read tools to "allow" and apply/delete 
 
 - In memory: cookies of the portal host, the current Bearer token and its expiry (the JWT `exp`), the gateway origin.
 - Token: `GET <baseUrl>/server/v2/security/token?cachebust=<ms>` with the cookies and `Accept: application/json, text/plain, */*`. The answer contains one or more JWTs: take the one whose `aud` is `helloid.services`, else the first (`/eyJ[\w-]+\.[\w-]+\.[\w-]+/g`). This is what `Export-HelloID.ps1` does (`Update-Token`).
-- Gateway: `GET <baseUrl>/server/v2/bootstrap/provisioning` with the cookies; the gateway is the first URL in the answer whose host contains `gateway`; keep its origin. `gatewayUrl` from the config wins when set. (`Find-Gateway` in `Export-HelloID.ps1`.)
+- Gateway: `GET <baseUrl>/server/v2/bootstrap/provisioning` with the cookies; the gateway is the first URL in the answer whose host contains `gateway`; keep its origin. `gatewayUrl` from the config wins when set. (`Find-Gateway` in `Export-HelloID.ps1`.) The gateway is optional: without it the login still succeeds (`gateway` null), and it is looked up again when a Provisioning tool needs it. While it is not found, every Provisioning tool is refused before it does anything, with a message that says so and names `gatewayUrl`; the tools for several environments list the environment as unavailable, and `helloid_check_health` gives it as a problem. The session and browser tools work.
 - Gateway requests: `Authorization: Bearer <token>`, `Accept: application/json, text/plain, */*`, `Origin: <baseUrl>`. Renew the token when it expires within 2 minutes, and once on a 401 (then retry once). If renewing fails (portal answers not 200), the session is expired: mark it so and tell the caller to log in again (`helloid_login`).
 - Cookies set by the portal in responses (`Set-Cookie`) update the in-memory cookies.
 - Reads of HelloID's lists use `take` large enough to get everything in one request (`999999`, as HelloID's own pages do), and `cachebust` where HelloID's page sends it.
@@ -146,6 +159,12 @@ The README explains this, and how to set read tools to "allow" and apply/delete 
 - **Enforcement only through its own plan and apply:** `helloid_start_evaluation` and every other evaluation always use `enforce=false` and have no enforce argument. `enforce=true` is sent only by `helloid_apply_enforcement` (mode `write` + `allowEnforce`, `confirmEnvironment`). No reconciliation actions exist in the server.
 - **Retrying failed actions and approving blocked actions** need mode `write` plus their own flag (`allowRetryActions`, `allowApproveBlocked`), and go through plan and apply. Approving a blocked group needs `confirmCount` equal to the planned number of actions.
 - Secrets in target system and notification system configurations are masked in every answer to Claude, the same way the userscript's export does (`exportSecrets: false`: password-type fields of the configuration form, names matching the secret pattern, replaced by the mask). On import, a masked value means "keep the value that is in HelloID", as in the userscript.
+- Secret entries: an object with `secret` true (the name in any case), or with bit 1 of `options` set beside a value (variables, as the admin interface has them), has `value`, `realValue` and `resolvesTo` masked whatever their type (not when empty), at any depth, also in lists.
+- Lists (owner decision): in lists, values whose name matches the secret pattern are masked by name everywhere, in Provisioning too, and so are the texts of a list with such a name. Values only: not inside scripts and form definitions (`scripts`, `scriptConfigurationForm`, `formSchema`, `fieldGroup`, `templateOptions`), not names of scripts or labels (`script`, `label`, `title`, `placeholder` in the name), and in a target system not in what describes something (next point): there only what is marked as a secret.
+- Target system configurations: secret names are also masked deeper in the groups that have values (not in groups named script, form, mapping, permission, resource, threshold, correlation, migration or metadata; `scriptConfiguration` is a group with values), as the userscript and `Export-HelloID.ps1` do.
+- Restoring covers every value that is exactly `***`, whatever tool wrote it and wherever it is. As the last check, a request whose body still has a value that is exactly `***` (also in JSON in a text; not a label, title, placeholder, description or `templateOptions`) is refused with the path, for Provisioning imports and for the public API.
+- Restoring `***` in lists matches items by GUID (`id`, `guid`, `automationVariableGuid`), else by name (a form field or input: by its key) among the items not matched by GUID; a numeric ID only tells items with the same name apart; never by position. Only what is made new gets empty secrets, and that is reported. A secret in a list of something that exists in HelloID, whose item is not found there (no GUID or name, an ambiguous or unknown name, an empty list, a list of texts that is only partly `***`), makes the import of that item fail instead of emptying or mixing up a secret.
+- The audit log masks secret entries too, and the texts in a list whose name matches the secret pattern. `helloid_plan_edit` does not show or audit the value of a secret entry, also when the change only has its path (`...[name=x].value`); when the item could not be read (so it is not known whether the entry is a secret), values of `value`, `realValue` and `resolvesTo` are left out of the audit.
 
 ## Audit log
 
@@ -341,8 +360,111 @@ Kinds, requests and checks (from the recording of HelloID's own pages):
 
 No other kinds can be deleted.
 
+## Service Automation and other admin areas (agreed direction)
+
+Background: `reports/HelloID Service Automation export plan 3.md`. Until a part below is worked out here as agreed behaviour, it is not built. Where this section differs from the sections above, the sections above and "Service Automation" below describe the server as it is now. Not built: everything not in "Service Automation" below (deletes, runs, approval workflows, Directory, Applications, Security, Settings, backup and restore).
+
+Agreed with the user:
+- The server will also cover Service Automation, Directory, Applications, Security and Settings. The userscripts and `Export-HelloID.ps1` are extended in the same project (this replaces, for this extension, the line under Technology that they are not changed).
+- Families the public API covers are read and written through it; the rest through the admin session. API credentials come from the server's configuration, per environment; they are never logged, audited, returned to Claude or exported. The userscript never uses the public API.
+- No hostname is hard-coded: the API base is the environment's `baseUrl` + `/api/v1`; other hosts come from the portal's own discovery.
+- Reads of the new areas are gated by flags as well as writes, per area. Run flags (anything that runs a task, form or data source) are separate, and so are backup and restore. The new flags are documented here before they are added.
+- Export and import of variables must both work. Whether secrets are exported in plain text follows a configuration setting; with it off, secrets are `***`, and `***` on import keeps the value in HelloID.
+- Security and Settings are never test targets of automated writes. Directory and synchronization settings are export only for now.
+- Import rules: the "Import traps" of report 3.
+
+Also agreed (2026-11-30), to be worked out per area before it is built:
+- Flag names `allowRead<Area>` / `allowWrite<Area>` (default false; areas as in report 2), `allowRunDelegatedForm`, `allowRunAutomationTask`, `allowRunDataSource`, `allowBackup`, `allowRestore`. Write needs mode `write` and the area's read flag. `safety.readOnly` also switches the new run flags off, because they change things.
+- Secrets in plain text are never returned to Claude and never in the audit log.
+- Credentials: API key and secret per environment in the gitignored `config.json`, never to Claude or Git. Principle 1 (nothing on disk) is about sessions and passwords.
+- `Export-HelloID.ps1` stays export only. Users of custom domains add their domain to the userscript in Tampermonkey.
+
+Agreed and built (described in the sections above):
+- The configuration is validated strictly, so a mistyped flag is refused (see Configuration).
+- Read, export, plan and apply of Automation, Delegated forms, Dynamic forms and Self-service (see Service Automation below).
+- A flag `allowExportSecrets` (default false) that writes plain-text secrets to a local file. Only the flag exists; the export to a local file is still to be worked out here.
+- Login works without a Provisioning gateway (see Session per environment).
+- Masking and restoring of secret entries, also in lists (see Safety).
+
+## Service Automation (public API)
+
+### Access
+
+- `environments.<name>.api`: `{ "key", "secret" }` (strict), optional. The base is `baseUrl` + `/api/v1`, https only (the config is refused otherwise). Never returned, logged, audited or exported; scrubbed from every error message.
+- Flags per area, all default false: `allowReadAutomation`, `allowWriteAutomation` (variables, tasks), `allowReadDelegatedForms`, `allowWriteDelegatedForms` (forms, categories), `allowReadDynamicForms`, `allowWriteDynamicForms` (forms, data sources), `allowReadSelfService`, `allowWriteSelfService` (products with their actions and group links, categories). Read and export need the read flag; plan needs mode `plan` and the read flag; apply needs mode `write`, the read flag and the write flag. A call is about one area and checks that area. `safety.readOnly` makes every environment `read`, so it blocks plan and apply. There are no run tools, so no run flags yet.
+- No login and no Provisioning gateway are needed.
+
+### API client (`src/serviceautomation/api.ts`)
+
+- Basic authentication, `User-Agent: helloid-mcp`, JSON. Redirects are followed by hand, for GET only and only to the same origin; another host is refused, so the header never leaves the portal.
+- Only GET is retried (twice: network errors, 429, 5xx). Paging as the API has it: `{total, data}` lists until `total`, bare lists with `skip`/`take` until a page is not full. An unknown GUID can answer 200 with null: that is "not found".
+- An error gives the status and the API's message. After a write whose body has a secret in it, the message is left out.
+
+### Families
+
+| Area | Kind | Reads | Writes |
+|---|---|---|---|
+| Automation | `variable` | `GET /automation/variables` | `POST /automation/variable`, `PUT /automation/variable/{name}` (value only) |
+| Automation | `automationTask` | `GET /automationtasks?includeDisabledTasks=true`, `GET /automationtasks/{guid}` | `POST /automationtasks/powershell` |
+| DelegatedForms | `delegatedFormCategory` | `GET /delegatedformcategories` | `POST /delegatedformcategories` |
+| DelegatedForms | `delegatedForm` | `GET /delegatedforms`, `GET /delegatedforms/{guid}` (only this has the script) | `POST /delegatedforms` |
+| DynamicForms | `dataSource` | `GET /datasource/all` | `POST /datasource` |
+| DynamicForms | `dynamicForm` | `GET /forms`, `GET /forms/{guid}` (only this has the schema) | `POST /forms` |
+| SelfService | `productCategory` | `GET /selfservice/categories` | `POST /selfservice/categories` |
+| SelfService | `product` | `GET /products`, `GET /products/{guid}` (only this has the actions) | `POST /products`, `POST /groups/{group}/selfserviceproducts`, `DELETE /groups/{group}/selfserviceproducts/{product}` (unlink) |
+
+No object is deleted and nothing is run.
+
+### Tools
+
+- `helloid_list_<kinds>` and `helloid_get_<kind>` per kind (`variables`, `automation_tasks`, `delegated_form_categories`, `delegated_forms`, `data_sources`, `dynamic_forms`, `product_categories`, `products`): lists with `search` (in the name) and paging; get by ID or by name (a product also by code). A get answers the export file of the item, the same as `Export-HelloID.ps1` writes: the header, `contents` (the kind), `source: "publicApi"`, `secretsIncluded: false`, `id`, `name`, the item under its kind (as the API gives it, secrets masked), `references: [{ type, id, name }]` (a dynamic form also `dynamicFormGUID`), `secrets: [{ key, hasValue }]` and `possibleSecrets: [{ field, lines }]`.
+- `helloid_export_service_automation`: one area, as a file kept in memory as `helloid_export_everything` does (`contents: "backups"`, `source: "publicApi"`, `area`, `complete`, `couldNotRead`, `files`: an export file per item).
+- `helloid_plan_service_automation`: `area`, `files` (export files of a get, an export or `Export-HelloID.ps1`; items of other areas, groups and agent pools are skipped), `removeGroups` (default false, see Import rules), writes nothing; answers per item what will be done (`todo`, `note`, `same`, `skip` with the reason), the changes with old and new values, and a plan ID. `helloid_apply_service_automation`: runs the plan. The general plan rules hold (one session, 30 minutes, once, fingerprints checked again, one write at a time per environment). In the order of the table; a failure does not stop the others, but what needs a failed item fails too. After each write the item is read back, and before and after are in the audit (masked). The audit line of a plan has the kinds and names of the items only.
+
+### Secrets
+
+- Never to Claude and never in the audit: secret entries, secret-named values (also in lists), objects whose name matches the secret pattern (their value), the fixed input of a data source and the default of a password field, and secret literals in scripts (below). `***` keeps the value in HelloID.
+- Variables: a masked value is never written. The API cannot change a variable without its value, so a variable with a masked value and another change is refused; a new one is made empty and reported. A given value of a secret is always written: the plan does not say whether it is the same.
+- Scripts are free text: they are scanned for a literal given to a secret-named variable or parameter. Such a literal is replaced by `***` and reported as a warning with its line. On apply, `***` in a script gets the literal back when the script in HelloID has exactly one for the same name; else the item is refused. The scan can miss secrets.
+- Showing them (owner decision): the `helloid_get_*` tools of kinds with scripts (tasks, delegated forms, data sources, products) have `unmaskScriptLiterals` (default false), for the one item of that call; only to be used when the user asked for it. It shows secret literals in scripts and nothing else. Never on a list, export, compare or plan, and not remembered. The audit line of the call says that it was used, for which item (kind, name, ID) and how many literals were shown, never a value. Always masked, whatever the parameter says: values of secret variables, what is marked as a secret, secret-named values and lists, inputs and password defaults, the API credentials, and in scripts the value of a Basic or Bearer authorization, tokens (JWT) and literals with a value in them that is masked elsewhere in the item. A masked literal in a file that is planned still keeps the value in HelloID.
+- Open: whether Claude may ever see values of secret variables and other marked secrets is asked to the owner. Until then: never.
+
+### Import rules (the import traps of report 3)
+
+- Matching: by GUID, else by name (a product by its code, a variable only by its name). An ambiguous name is refused. GUIDs come from HelloID and are never sent for a new item.
+- An item (under its kind in a file) can be partial: keys left out keep what HelloID has; a key HelloID does not have is refused (a mistyped key), and so is a change of a key that cannot be changed. The full object is read and sent back with the changes, because the API resets or removes what is left out in some families.
+- References (categories, groups, agent pools, dynamic forms, data sources in a form's schema) are mapped by GUID, else by the name in `references`, also to items made in the same plan; what cannot be mapped is refused.
+- Products: the five `on*` lists are always sent; the code is mandatory, letters and digits only, and cannot change; groups are never in the body, they are linked and unlinked one by one (see Groups). The code is compared case-insensitively (HelloID stores it in capitals); an update sends the stored one.
+- Groups (owner decision): of products and delegated forms, groups are added and removed explicitly. The plan lists every group to add and to remove, by name and ID. Groups of the file that HelloID does not have are added; groups that are only in HelloID stay (the plan names them), unless the call has `removeGroups: true` (default false; for that call only). A delegated form gets the merged list, because the API replaces the whole list. Right before an item is written, the groups it has and the groups to add and remove are compared with the plan: when they differ, the item fails and nothing of it is written. After the write they are read back and checked.
+- Delegated forms: `accessGroups` is always sent, as a list of GUIDs; the dynamic form is referred to by its `formOriginalGUID`.
+- Dynamic forms: posted only when changed, because every post makes a new version. Products refer to the version's GUID; delegated forms to the original.
+- Product categories: sent in full, because left-out keys are reset. Data sources: sent in full. Native data sources are never made or changed.
+- Tasks: disabled tasks are listed but cannot be updated: a change of one is refused, and no task is made disabled. The API stores every task variable as not secret: a new or changed task with a secret or masked variable is refused, and so is any change of a task that has a secret variable in HelloID (not verified that a partial update keeps it). A variable that is masked only because of its name, and is plain text in HelloID already, can stay as it is.
+- Approval workflows have no API: a product keeps its own; another one in a file of the same product (by GUID) is refused; a product of another environment (by code) keeps the one it has, and a new one gets HelloID's default (reported). The same holds for legacy actions.
+
+### Chosen, to be confirmed
+
+1. Confirmed by the owner: flags are checked per call (a refusal names the flag), and the tools stay visible. To be confirmed: a write flag without its read flag is refused at the call, not at startup.
+2. Reading the names of referenced objects of another area (groups, agent pools, dynamic forms, data sources) needs only the flag of the call's own area; only GUID and name are used.
+3. Confirmed by the owner: new products get visibility `Disabled` and new delegated forms are made disabled. To be confirmed: product categories as the file has them.
+4. Confirmed by the owner: secret literals in scripts are masked by default, and can be asked for (see Secrets). To be confirmed: Basic and Bearer values, tokens and literals that hold a masked value of the same item stay masked.
+5. Variables whose name matches the secret pattern are treated as secret, also without the flag.
+6. A variable cannot be renamed and its secret flag cannot be changed.
+7. Tasks: only PowerShell tasks without a template are updated; new tasks only of container 1 (product tasks were not tested). Name, agent pool, script and variables can change.
+8. Legacy product actions (`actions`) are sent back as they are and cannot be changed; a new product does not get them (reported).
+9. Groups: decided by the owner (see Import rules). To be confirmed: other lists that are given (categories, product actions) replace the whole list in HelloID; the plan shows it.
+10. The plan of a dynamic form warns that products may keep referring to the old version (not proven).
+11. Search is done by the server, on the name.
+12. A product matched by its code (of another environment) keeps its own approval workflow and legacy actions.
+13. Task variables are merged by name; none is removed.
+14. The `key` of a form field or input counts as its name when list items are matched.
+15. A secret that is given in plain text is always planned as a change, so a plan does not tell whether it is the same.
+16. The secret of an existing item that is `***` in the file and empty in HelloID is refused for Service Automation; a Provisioning import leaves it empty, as the userscript does.
+17. A list of secrets at the top of a target system configuration (not in a group) is masked by name too.
+
 ## Testing
 
+- Service Automation: the API client (credentials, redirects, retries, paging, scrubbing), the flags, every family against the fake server, every import rule, and that no secret is in an answer or the audit.
 - Unit and integration tests with `node:test` against `test/fake-helloid.ts`, which plays the portal (`/server/v2/security/token`, `/server/v2/bootstrap/provisioning`) and the gateway, with synthetic fixtures in HelloID's response shapes. Fixtures are made up: no data from the recordings in `gitignored/` is committed (the recordings may be read locally to learn the shapes).
 - Tests for the script tools: the DryRun check with made-up PowerShell (a Tools4ever-style script with guarded splatted calls in functions, unguarded writes, overrides, else-branch and nested guards, strings with braces, here-strings, comments, continuations, functions), `helloid_check_scripts`, every dry-run tool (flag, any mode and readOnly, the exact request bodies with the real configuration values, never in the output or the audit, the refusal on findings, a given script, a planned script, person paging), the field mapping preview (saved, given, changed, planned), and the warnings in edit and import plans.
 - Tests for: the entitlement action tools (labels, paging, filters), the health check (a failing check, a logged-out environment), and retry / approve / enforcement (flags, mode, readOnly, the exact requests, confirmCount / confirmEnvironment, changed since the plan, processing, not Error, another session, applied twice, audit); config validation; caller auth (no token, wrong token, wrong Origin); token renewal and 401 retry; expired session; mode and flag refusals; plan fingerprint mismatch; plan used twice; lock; audit lines (and that no secret or token is in them); secret masking; every read tool; every report; evaluation (including SSE parsing); every planner against the userscript's behaviour; every delete kind with its checks and refusals.

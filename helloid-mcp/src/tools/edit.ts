@@ -11,7 +11,7 @@ import { changedScriptFindings, DRYRUN_RULE, isPowerShellSystem, scriptWarningLi
 import { canonicalKind, type CanonicalKind, ITEM_KINDS, type ItemKind, ItemReader, KINDS } from '../changes/kinds.ts';
 import { formatPath, parsePath, resolvePath } from '../changes/paths.ts';
 import { classifyFiles, type InputFile } from '../planners/index.ts';
-import { isPlainObject, SECRET_MASK, SECRET_NAME } from '../safety.ts';
+import { ENTRY_VALUE, isPlainObject, SECRET_MASK, SECRET_NAME } from '../safety.ts';
 import { maskForAudit } from '../audit.ts';
 import {
   defineTool,
@@ -79,11 +79,23 @@ const lastKeyOf = (path: string) => {
   }
 };
 
+/** Any value or realValue (or resolvesTo) in it masked: for a change of a secret entry. */
+function maskEntryValues(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(maskEntryValues);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([k, v]) => [k, ENTRY_VALUE.test(k) && v !== null && v !== '' ? SECRET_MASK : maskEntryValues(v)]),
+  );
+}
+
+/** Per call (its changes): the changes that were not of a secret entry, so their values can be in the audit. */
+const notSecret = new WeakMap<object, Set<string>>();
+
 /** A change as the plan shows it: previews (secrets masked), and a diff for texts. */
 function changeRow(detail: ChangeDetail) {
   const key = lastKeyOf(detail.target);
-  const secret = key !== undefined && SECRET_NAME.test(key);
-  const show = (value: unknown) => (value === null && detail.change !== 'set' ? null : secret && value !== '' && value !== null ? JSON.stringify(SECRET_MASK) : preview(value, key));
+  const secret = key !== undefined && (SECRET_NAME.test(key) || (detail.secretEntry && ENTRY_VALUE.test(key)));
+  const show = (value: unknown) => (value === null && detail.change !== 'set' ? null : secret && value !== '' && value !== null ? JSON.stringify(SECRET_MASK) : preview(detail.secretEntry ? maskEntryValues(value) : value, key));
   const text =
     !secret && (isText(detail.before) || isText(detail.after)) && (typeof detail.before === 'string' || detail.before === null) && (typeof detail.after === 'string' || detail.after === null)
       ? textDiff(detail.before as string | null, detail.after as string | null)
@@ -133,16 +145,22 @@ function addScriptWarnings(before: Any, after: Any, details: ChangeDetail[]): st
 /** The values of the changes in the audit: masked where the path says it is a secret (and large ones hashed). */
 function auditEdit(args: Record<string, unknown>): unknown {
   const changes = (isPlainObject(args.changes) ? args.changes : {}) as Any;
+  // Whether an entry is a secret is only known when the item was read: without that, its values are masked
+  const known = notSecret.get(changes);
+  const isKnown = (change: string, path: unknown) => known?.has(`${change} ${String(path)}`) ?? false;
   const maskValue = (path: unknown, value: unknown) => {
     const key = typeof path === 'string' ? lastKeyOf(path) : undefined;
-    return key !== undefined && SECRET_NAME.test(key) ? (value === '' || value === null ? value : SECRET_MASK) : maskForAudit(value);
+    const plain = isKnown('set', path);
+    if (key !== undefined && (SECRET_NAME.test(key) || (!plain && ENTRY_VALUE.test(key)))) return value === '' || value === null ? value : SECRET_MASK;
+    return maskForAudit(plain ? value : maskEntryValues(value));
   };
+  const maskList = (l: Any, value: unknown) => maskForAudit(isKnown('list', l?.path) ? value : maskEntryValues(value));
   return {
     ...args,
     changes: {
       ...changes,
       ...(Array.isArray(changes.set) ? { set: changes.set.map((s: Any) => ({ ...s, value: maskValue(s?.path, s?.value) })) } : {}),
-      ...(Array.isArray(changes.lists) ? { lists: changes.lists.map((l: Any) => ({ ...l, value: maskForAudit(l?.value) })) } : {}),
+      ...(Array.isArray(changes.lists) ? { lists: changes.lists.map((l: Any) => ({ ...l, match: maskList(l, l?.match), value: maskList(l, l?.value) })) } : {}),
     },
   };
 }
@@ -231,6 +249,9 @@ export const planEdit = defineTool({
       );
     }
     const { doc: changed, details } = applyChanges(doc, changes, def.spec);
+    const keyOf = (d: ChangeDetail) => `${d.change === 'set' || d.change === 'unset' ? d.change : 'list'} ${d.path}`;
+    const secretKeys = new Set(details.filter((d) => d.secretEntry).map(keyOf));
+    notSecret.set(call.args.changes, new Set(details.map(keyOf).filter((key) => !secretKeys.has(key))));
     if (kind === 'targetSystem') {
       const left = addScriptWarnings(doc, changed, details);
       if (left.length) notes.push(...left);

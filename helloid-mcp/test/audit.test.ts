@@ -34,6 +34,25 @@ describe('audit masking', () => {
     });
   });
 
+  it('masks the values of secret entries, also in lists, and lists of secrets', () => {
+    const masked = maskForAudit({
+      variables: [
+        { name: 'a', value: 'clear', realValue: 'blob', options: 1 },
+        { name: 'b', value: 'shown', options: 2 },
+        { name: 'c', value: 5, Secret: true },
+      ],
+      tokens: ['clear'],
+    });
+    assert.deepEqual(masked, {
+      variables: [
+        { name: 'a', value: '***', realValue: '***', options: 1 },
+        { name: 'b', value: 'shown', options: 2 },
+        { name: 'c', value: '***', Secret: '***' },
+      ],
+      tokens: ['***'],
+    });
+  });
+
   it('replaces JWTs and large contents', () => {
     const jwt = makeJwt({ aud: 'helloid.services' });
     const large = 'x'.repeat(5000);

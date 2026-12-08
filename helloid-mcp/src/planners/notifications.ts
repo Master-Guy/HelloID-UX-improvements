@@ -14,7 +14,10 @@ import {
   isPlainObject,
   type PlannerEnv,
   readCustomEvents,
+  emptiedNote,
+  hasMask,
   restoreValues,
+  secretsNote,
   sameAgentSelection,
   sameJson,
   valuesOrDefaults,
@@ -136,6 +139,17 @@ export function notificationImports(env: PlannerEnv) {
       const rest: Any = Object.fromEntries(
         Object.entries(notification).filter(([key]) => !NOTIFICATION_NAMES.includes(key) && key !== 'lastChange' && key !== 'couldNotRead'),
       );
+      const emptied: string[] = [];
+      let templateData: Any;
+      try {
+        templateData = restoreValues(rest.notificationTemplateData, current && (current.notificationTemplateData ?? {}), { emptied });
+        const { notificationTemplateData: _data, ...others } = rest;
+        if (hasMask(others)) Object.assign(rest, restoreValues(others, current, { emptied }));
+      } catch (e) {
+        skipped.push(`${label}: ${(e as Error).message}`);
+        continue;
+      }
+      if (emptied.length) notes.push(`${label}: ${emptiedNote(emptied)}`);
       const body = {
         ...rest,
         identifier: match?.identifier ?? env.uuid(),
@@ -143,7 +157,7 @@ export function notificationImports(env: PlannerEnv) {
         customEventId,
         notificationSystemId: sender.systemId,
         notificationTemplateId: templateId,
-        notificationTemplateData: restoreValues(rest.notificationTemplateData, current?.notificationTemplateData),
+        notificationTemplateData: templateData,
         dataReferences: references.filter(Boolean),
         tenantUrl: env.origin,
         enabled: match ? rest.enabled === true : false,
@@ -223,7 +237,7 @@ export function notificationImports(env: PlannerEnv) {
 
     const fileConfig = isPlainObject(file.systemConfiguration) ? (file.systemConfiguration as Any) : null;
     const currentConfig = current?.systemConfiguration;
-    const configValues = (config: Any) => restoreValues(fileConfig?.data, config?.data) ?? {};
+    const configValues = (config: Any) => restoreValues(fileConfig?.data, config && (config.data ?? {}), { isNew: created }) ?? {};
     const templateWork = current ? templatesFor(withScripts(current)) : null;
     const names = (items: Any[]) => items.map((item) => `"${item.displayName}"`).join(', ');
     const differs: Record<string, boolean> = {
@@ -267,7 +281,7 @@ export function notificationImports(env: PlannerEnv) {
         id: found?.systemId,
         name: found?.displayName ?? name,
         lines: [created ? 'a new notification system, with:' : 'overwrites:', ...chosenParts.map((label) => `  - ${label}`)],
-        notes: problemsNow,
+        notes: [...problemsNow, created && differs.values && secretsNote([fileConfig?.data])].filter(Boolean),
       });
     }
 

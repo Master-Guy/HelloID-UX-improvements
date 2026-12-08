@@ -19,6 +19,7 @@ import { personTools } from './persons.ts';
 import { reportTools } from './reports.ts';
 import { rulePublishTools } from './rule-publish.ts';
 import { ruleTools } from './rules.ts';
+import { serviceAutomationTools } from './service-automation.ts';
 import { sessionTools } from './session.ts';
 import { settingTools } from './settings.ts';
 import { systemTools } from './systems.ts';
@@ -42,6 +43,7 @@ export const TOOL_GROUPS: ReadonlyArray<ToolGroup> = [
   rulePublishTools,
   compareTools,
   dryRunTools,
+  serviceAutomationTools,
 ];
 
 /** Registers every tool of every group on an MCP server. */

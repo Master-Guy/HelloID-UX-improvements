@@ -12,7 +12,7 @@ The full design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Tools
 
-All tools except `helloid_list_environments` and the browser tools take `environment` (a name from `config.json`). Lists come in pages (`offset`, `limit`, default 100) with a `total`; a get tool gives one item in full. Secrets in configurations are masked as `***`, as the userscript's export masks them.
+All tools except `helloid_list_environments` and the browser tools take `environment` (a name from `config.json`). Lists come in pages (`offset`, `limit`, default 100) with a `total`; a get tool gives one item in full. Secrets in configurations are masked as `***`, as the userscript's export masks them; so are the values of variables marked as a secret, also in lists.
 
 | Tools | What | Needs |
 |---|---|---|
@@ -56,6 +56,24 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_list_dryrun_persons` | The persons to pick for a dry run or a preview (HelloID's search and paging) | mode `read` |
 | `helloid_preview_field_mapping` | The values of a PowerShell system's field mapping for one person and action (saved, given, partly changed or planned mapping); no script runs | mode `read` |
 | `helloid_dryrun_account_action`, `helloid_dryrun_permission_action`, `helloid_dryrun_permission_import`, `helloid_dryrun_uniqueness` | HelloID's dry run of an account script, a permission script, an import permissions script or the uniqueness script: **the real script runs against the real target system** with DryRun on; refused when the DryRun check finds anything | `allowDryRun` |
+
+### Service Automation (public API)
+
+These need `api` in `config.json` and the flags of their area, but no login and no Provisioning gateway.
+
+| Tools | What | Needs |
+|---|---|---|
+| `helloid_list_variables`, `helloid_get_variable`, `helloid_list_automation_tasks`, `helloid_get_automation_task` | The variable library and the tasks (disabled ones too) | mode `read` + `allowReadAutomation` |
+| `helloid_list_delegated_forms`, `helloid_get_delegated_form`, `helloid_list_delegated_form_categories`, `helloid_get_delegated_form_category` | Delegated forms with their script, and their categories | mode `read` + `allowReadDelegatedForms` |
+| `helloid_list_dynamic_forms`, `helloid_get_dynamic_form`, `helloid_list_data_sources`, `helloid_get_data_source` | Dynamic forms with their schema, and data sources | mode `read` + `allowReadDynamicForms` |
+| `helloid_list_products`, `helloid_get_product`, `helloid_list_product_categories`, `helloid_get_product_category` | Products with their actions and groups, and their categories | mode `read` + `allowReadSelfService` |
+| `helloid_export_service_automation` | Every item of one area in one file (a resource link, secrets masked) | mode `read` + the area's `allowRead` flag |
+| `helloid_plan_service_automation` | Compares export files (also of `Export-HelloID.ps1`) with HelloID; writes nothing; gives a plan ID | mode `plan` + the area's `allowRead` flag |
+| `helloid_apply_service_automation` | Runs such a plan: **writes to HelloID** | mode `write` + the area's `allowRead` and `allowWrite` flags |
+
+Nothing is deleted or run. A get gives the same file as `Export-HelloID.ps1` writes per item; change it (or leave out the keys that don't change) and give it to the plan. `***` keeps the value HelloID has; secret literals in scripts are masked too (a scan: it can miss some), and a masked literal that can't be restored is refused. New products and delegated forms are made disabled. Groups of products and delegated forms are only added; `removeGroups: true` in the plan call also removes those that are not in the file, and the plan lists each one. The get tools of tasks, delegated forms, data sources and products can show the secret literals in the scripts of one item (`unmaskScriptLiterals`, only when you ask for it; each use is in the audit log); every other secret stays masked. Tasks with secret variables are not written: the public API would store them as plain text. The rules are in [docs/DESIGN.md](docs/DESIGN.md), Service Automation.
+
+### Modes and codes
 
 Every mode includes `read`; `allowEvaluate` and `allowDryRun` work whatever the mode. Only `helloid_apply_enforcement` enforces (`helloid_start_evaluation` never does); no tool reconciles.
 
@@ -170,7 +188,7 @@ The rest of the file:
 | `safety.readOnly` | `true` makes every environment `read`, whatever its own mode. `allowEvaluate` and `allowDryRun` still work (they need no mode): set them `false` to stop those. |
 | `environments.<name>` | One entry per HelloID environment. The name (letters, digits, `-`, `_`) is what you and Claude use in every tool call. |
 | `.baseUrl` | The portal, e.g. `https://customer.helloid.com` (host only, no path). |
-| `.gatewayUrl` | The provisioning gateway. Leave it `null`: the server finds it after the login. Only set it when that fails (the browser DevTools show it in the requests of the Target systems page). |
+| `.gatewayUrl` | The provisioning gateway. Leave it `null`: the server finds it after the login. An environment without Provisioning has none: the login works, and the Provisioning tools are refused. Only set it when the environment has Provisioning and it was not found (the browser DevTools show it in the requests of the Target systems page). |
 | `.mode` | `read` (read tools only), `plan` (read + plan), `write` (read + plan + apply). |
 | `.allowEvaluate` | Rule evaluation and the persons preview (they change nothing). Default `true`. |
 | `.allowDelete` | The delete tools; only with mode `write`. Default `false`. |
@@ -180,13 +198,20 @@ The rest of the file:
 | `.allowApproveBlocked` | Approving blocked entitlement actions; only with mode `write`. Default `false`. |
 | `.allowEnforce` | Enforcement (the plan also needs `allowEvaluate`); only with mode `write`. Default `false`. |
 | `.allowDryRun` | HelloID's dry runs of target system scripts (`helloid_dryrun_*`): the real script runs against the real target system with DryRun on, so only scripts the DryRun check finds nothing in are sent. Any mode. Default `false`. |
+| `.allowExportSecrets` | Reserved, does nothing yet: plain-text secrets in an export to a local file, which the server does not have. Secrets are never returned to Claude and never in the audit log, whatever this says. Default `false`. |
+| `.allowReadAutomation`, `.allowWriteAutomation`, `.allowReadDelegatedForms`, `.allowWriteDelegatedForms`, `.allowReadDynamicForms`, `.allowWriteDynamicForms`, `.allowReadSelfService`, `.allowWriteSelfService` | Service Automation per area. Writing also needs mode `write` and the read flag. Default `false`. |
+| `.api.key`, `.api.secret` | Optional: the key and secret of HelloID's public API, for Service Automation. Only sent to `baseUrl` (which must be https); never returned, logged or audited. Leave `api` out when you don't use it. |
 | `.login` | Optional: how the login starts. Leave it out to choose the identity provider on HelloID's sign-in page yourself. |
 | `.login.provider` | The identity provider to open directly, as named on the sign-in page (e.g. `"Microsoft"`, `"Local"`; case does not matter, the whole name). The server reads the public sign-in page (no cookies) and opens Chrome on that provider's link, so you skip the choice. `npm run cli -- providers <environment>` lists the names. When the name is not on the page, the login fails and names the ones that are. |
 | `.login.username` | A username to pass on (`username=<value>` added to the address Chrome opens: the provider's link, or the sign-in page when no provider is set), as HelloID's own sign-in page does with `?username=`. Whether the provider fills it in is up to the provider. |
 
-`config.example.json` has `"login": { "provider": "Microsoft", "username": "someone@example.com" }` as an example: change both to your own, or remove `login`. Unknown keys in `login` are refused.
+`config.example.json` has `"login": { "provider": "Microsoft", "username": "someone@example.com" }` as an example: change both to your own, or remove `login`.
 
-`%VAR%` in the paths is replaced by the environment variable. The server refuses to start on an invalid config and says which field is wrong.
+`%VAR%` in the paths is replaced by the environment variable. The server refuses to start on an invalid config and says which field is wrong. Unknown keys are refused everywhere, also comments such as `"_note"`, and the message names the key (e.g. `environments.training: unknown key "environments.training.allowDelte"`). To check your file without starting the server (it prints no values):
+
+```powershell
+node -e "import('./src/config.ts').then(c => { c.loadConfig(); console.log('config.json is valid') }).catch(e => { console.error(e.message); process.exitCode = 1 })"
+```
 
 ### 3. The Chrome profile and the login extensions (once)
 
@@ -309,7 +334,7 @@ In the Inspector, choose transport **Streamable HTTP**, URL `http://127.0.0.1:39
 
 ## Audit log
 
-One file per day (UTC) in `audit.dir` (default `%LOCALAPPDATA%\helloid-mcp\audit`), e.g. `2026-11-19.jsonl`. One line per tool call: time, MCP session, environment, tool, arguments, result (`ok` / `refused` / `error`) and a short summary. Values whose name says they are a secret are masked, large file contents are replaced by their size and SHA-256, and cookies, tokens and passwords are never written. The files are only appended to, never removed.
+One file per day (UTC) in `audit.dir` (default `%LOCALAPPDATA%\helloid-mcp\audit`), e.g. `2026-11-19.jsonl`. One line per tool call: time, MCP session, environment, tool, arguments, result (`ok` / `refused` / `error`) and a short summary. Values whose name says they are a secret, and values of variables marked as a secret, are masked, large file contents are replaced by their size and SHA-256, and cookies, tokens and passwords are never written. The files are only appended to, never removed.
 
 ```powershell
 Get-Content "$env:LOCALAPPDATA\helloid-mcp\audit\$((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')).jsonl" | ConvertFrom-Json | Format-Table time, environment, tool, result, summary

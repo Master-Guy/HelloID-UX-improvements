@@ -2,6 +2,7 @@
 // show/hide/close Chrome.
 
 import { z } from 'zod';
+import { AREAS } from '../config.ts';
 import { findIdentityProvider } from '../helloid/signin.ts';
 import { effectiveMode } from '../safety.ts';
 import { defineTool, readAnnotations, type ToolGroup } from './helpers.ts';
@@ -27,10 +28,14 @@ const environmentInfo = z.object({
   allowApproveBlocked: z.boolean(),
   allowEnforce: z.boolean(),
   allowDryRun: z.boolean().describe('The dry-run tools (target system scripts run by HelloID with DryRun on), whatever the mode'),
+  apiConfigured: z.boolean().describe('Whether config.json has the key and secret of the public API (Service Automation)'),
+  areas: z
+    .array(z.object({ area: z.enum(AREAS), read: z.boolean(), write: z.boolean() }))
+    .describe('Service Automation: the flags allowRead<Area> and allowWrite<Area> (writing also needs mode "write" and the read flag)'),
   loggedIn: z.boolean(),
   sessionState: z.enum(['logged-out', 'logged-in', 'expired']).describe('"expired": log in again with helloid_login'),
   tokenValidUntil: z.string().nullable().describe('ISO time the current token expires (it is renewed automatically while the login lasts)'),
-  gateway: z.string().nullable().describe('The provisioning gateway origin, once logged in'),
+  gateway: z.string().nullable().describe('The provisioning gateway origin, once logged in; null also when it was not found (no Provisioning)'),
 });
 
 export const listEnvironments = defineTool({
@@ -38,7 +43,7 @@ export const listEnvironments = defineTool({
   title: 'List HelloID environments',
   description:
     'Lists the HelloID environments in config.json with their mode (read / plan / write), their flags ' +
-    '(allowEvaluate, allowDelete, allowRevokingRuleDelete, allowRevokingRulePublish, allowRetryActions, allowApproveBlocked, allowEnforce, allowDryRun), and whether the server is logged in to each (and until when ' +
+    '(allowEvaluate, allowDelete, allowRevokingRuleDelete, allowRevokingRulePublish, allowRetryActions, allowApproveBlocked, allowEnforce, allowDryRun, and those of the Service Automation areas), and whether the server is logged in to each (and until when ' +
     'the token is valid). Changes nothing. Works in every mode.',
   access: 'none',
   environment: false,
@@ -66,6 +71,8 @@ export const listEnvironments = defineTool({
         allowApproveBlocked: config.allowApproveBlocked,
         allowEnforce: config.allowEnforce,
         allowDryRun: config.allowDryRun,
+        apiConfigured: config.api !== undefined,
+        areas: AREAS.map((area) => ({ area, read: config[`allowRead${area}`], write: config[`allowWrite${area}`] })),
         loggedIn: state === 'logged-in',
         sessionState: state,
         tokenValidUntil:
@@ -140,7 +147,7 @@ export const login = defineTool({
   output: {
     environment: z.string(),
     tokenValidUntil: z.string().nullable(),
-    gateway: z.string(),
+    gateway: z.string().nullable().describe('null: the portal names no Provisioning gateway, so the Provisioning tools are refused'),
   },
   annotations: sessionAnnotations,
   async handler(call, context) {
@@ -154,11 +161,12 @@ export const login = defineTool({
     return {
       summary:
         `Logged in to '${environment.name}'` +
-        (result.tokenValidUntil ? `; the token is valid until ${result.tokenValidUntil} and is renewed automatically.` : '.'),
+        (result.tokenValidUntil ? `; the token is valid until ${result.tokenValidUntil} and is renewed automatically.` : '.') +
+        (result.gateway ? '' : ' The portal names no Provisioning gateway: the Provisioning tools are refused for this environment (see gatewayUrl in config.json).'),
       structured: {
         environment: result.environment,
         tokenValidUntil: result.tokenValidUntil ?? null,
-        gateway: result.gateway,
+        gateway: result.gateway ?? null,
       },
     };
   },

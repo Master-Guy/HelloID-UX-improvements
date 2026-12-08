@@ -5,14 +5,17 @@
 // PowerShell v2 is skipped (as the userscript does), so its checklist steps never run either.
 
 import { IMPORT_PATHS } from '../helloid/endpoints.ts';
+import { restoreMasked } from '../safety.ts';
 import {
   type Any,
   type Auto,
   EXPORT_MASK,
+  emptiedNote,
   error,
   entitlementLabel,
   FETCH_ALL_TAKE,
   fetchSystems,
+  hasMask,
   isPlainObject,
   mergeSettings,
   type PlannerEnv,
@@ -24,7 +27,7 @@ import {
   RULE_ENTITLEMENT_FIELDS,
   ruleEntitlement,
   sameAgentSelection,
-  settingSecretKeys,
+  secretsNote,
   warn,
 } from './common.ts';
 
@@ -205,23 +208,7 @@ export function changedParts(body: Any, currentBody: Any): string[] {
 }
 
 /** Secrets that were left out of the file ("***") keep the value the system has now. */
-function restoreSecrets(configuration: Any, current: Any): Any {
-  const restored: Any = { ...configuration };
-  settingSecretKeys(configuration).forEach(([group, key]) => {
-    if (group) {
-      if (restored[group][key] !== EXPORT_MASK) return;
-      restored[group] = { ...restored[group], [key]: current[group]?.[key] ?? null };
-    } else if (restored[key] === EXPORT_MASK) {
-      restored[key] = current[key] ?? null;
-    }
-  });
-  if (!isPlainObject(configuration.scriptConfiguration)) return restored;
-  const values: Any = { ...configuration.scriptConfiguration };
-  Object.keys(values).forEach((key) => {
-    if (values[key] === EXPORT_MASK) values[key] = current.scriptConfiguration?.[key] ?? null;
-  });
-  return { ...restored, scriptConfiguration: values };
-}
+const restoreSecrets = (configuration: Any, current: Any, isNew: boolean): Any => restoreMasked(configuration, current, { isNew, empty: null });
 
 /** Two notifications with the same content? Not counting when they were changed and what HelloID fills in itself. */
 export function sameNotification(a: Any, b: Any): boolean {
@@ -722,7 +709,16 @@ export function targetSystemImport(env: PlannerEnv) {
       const body = notificationFor(notification, match?.identifier ?? env.uuid(), fileSystemId, system);
       // Secrets the file left out ("***") keep the value they have here
       if (isPlainObject(body.notificationTemplateData)) {
-        body.notificationTemplateData = restoreValues(body.notificationTemplateData, current?.notificationTemplateData);
+        const emptied: string[] = [];
+        try {
+          body.notificationTemplateData = restoreValues(body.notificationTemplateData, current && (current.notificationTemplateData ?? {}), { emptied });
+          const { notificationTemplateData: _data, ...others } = body;
+          if (hasMask(others)) Object.assign(body, restoreValues(others, current, { emptied }));
+        } catch (e) {
+          skipped += warn(`\n\nNotification "${notification.name}" is not imported: ${(e as Error).message}.`);
+          continue;
+        }
+        if (emptied.length) skipped += warn(`\n\nNew notification "${notification.name}": ${emptiedNote(emptied)}.`);
       }
       if (match && sameNotification(body, current)) continue;
       requests.push({
@@ -870,9 +866,7 @@ export function targetSystemImport(env: PlannerEnv) {
     const missingPermissions = () => missing.filter((m) => m.entitlement.type === 'Permission');
     if (!missingPermissions().length) return result;
     const configuration = data.configuration ?? {};
-    const leftOut =
-      Object.values(configuration.scriptConfiguration ?? {}).includes(EXPORT_MASK) ||
-      settingSecretKeys(configuration).some(([group, key]) => (group ? configuration[group][key] : configuration[key]) === EXPORT_MASK);
+    const leftOut = hasMask(configuration);
     if (created && leftOut) {
       notes.push("the permissions of the new system can't be retrieved before its secrets are set: " + 'set them, then import the file again to link the permissions');
       return result;
@@ -1040,7 +1034,7 @@ export function targetSystemImport(env: PlannerEnv) {
         return auto.planned({
           isNew: true,
           name,
-          notes: [missing, laterNote].filter(Boolean),
+          notes: [missing, laterNote, secretsNote([data.configuration])].filter(Boolean),
           lines: ['a new target system, DISABLED, with:', ...steps.filter((step) => step.applies?.(data.configuration) ?? true).map((step) => `  - ${step.name}`)],
         });
       }
@@ -1066,7 +1060,7 @@ export function targetSystemImport(env: PlannerEnv) {
       agentSelection: await fetchFromGateway(IMPORT_PATHS.agentSelection(id)).catch(() => []),
     });
     const current = await loadCurrent();
-    const fileConfiguration = restoreSecrets(data.configuration, current);
+    const fileConfiguration = restoreSecrets(data.configuration, current, created);
     let configuration: Any = {
       ...(partial ? current : {}),
       ...fileConfiguration,

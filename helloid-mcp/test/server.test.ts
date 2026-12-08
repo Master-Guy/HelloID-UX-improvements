@@ -234,6 +234,32 @@ describe('session and browser tools', () => {
     assert.doesNotMatch(audit, new RegExp(TOKEN));
   });
 
+  it('logs in to an environment without a Provisioning gateway, and refuses the Provisioning tools there', async () => {
+    const client = await server.connect();
+    const call = async (name: string, args: Record<string, unknown> = { environment: 'training' }) =>
+      (await client.callTool({ name, arguments: args })) as CallToolResult;
+    server.chrome.onGetCookies = () => server.chrome.simulateLogin(fake);
+    fake.state.bootstrapGateway = 'https://cdn-only.example.test';
+    try {
+      const login = await call('helloid_login');
+      assert.notEqual(login.isError, true, text(login));
+      assert.equal((login.structuredContent as any).gateway, null);
+      assert.match(text(login), /Provisioning tools are refused/);
+      for (const name of ['helloid_list_target_systems', 'helloid_export_everything']) {
+        const result = await call(name);
+        assert.equal(result.isError, true);
+        assert.match(text(result), /^Refused: the provisioning gateway of 'training' was not found/);
+        assert.equal(auditLines(dir).at(-1)!.result, 'refused');
+      }
+      const health = (await call('helloid_check_health')).structuredContent as any;
+      assert.equal(health.environments[0].loggedIn, true);
+      assert.equal(health.environments[0].checks, null);
+      assert.match(health.environments[0].problems[0], /was not found/);
+    } finally {
+      fake.state.bootstrapGateway = BOOTSTRAP_GATEWAY;
+    }
+  });
+
   it('reports a login timeout as a tool error', async () => {
     await server.close();
     server = await startTestServer(config, { loginTimeoutMs: 30 });

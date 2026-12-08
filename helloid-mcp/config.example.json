@@ -21,6 +21,16 @@
       "allowApproveBlocked": false,
       "allowEnforce": false,
       "allowDryRun": false,
+      "allowExportSecrets": false,
+      "allowReadAutomation": false,
+      "allowWriteAutomation": false,
+      "allowReadDelegatedForms": false,
+      "allowWriteDelegatedForms": false,
+      "allowReadDynamicForms": false,
+      "allowWriteDynamicForms": false,
+      "allowReadSelfService": false,
+      "allowWriteSelfService": false,
+      "api": { "key": "REPLACE-WITH-THE-API-KEY", "secret": "REPLACE-WITH-THE-API-SECRET" },
       "login": { "provider": "Microsoft", "username": "someone@example.com" }
     }
   }

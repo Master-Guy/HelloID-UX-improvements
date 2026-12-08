@@ -7,12 +7,12 @@ import type { CallToolResult, ServerNotification, ServerRequest, ToolAnnotations
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import { z } from 'zod';
 import type { AuditChange, AuditResult } from '../audit.ts';
-import type { EnvironmentConfig } from '../config.ts';
+import type { Area, EnvironmentConfig } from '../config.ts';
 import type { HelloIdClient } from '../helloid/client.ts';
 import { Exporter, GatewayReader } from '../helloid/exports.ts';
 import type { EnvironmentSession } from '../helloid/session.ts';
 import { errorMessage } from '../log.ts';
-import { type Access, RefusedError, requireAccess } from '../safety.ts';
+import { type Access, RefusedError, requireAccess, requireArea } from '../safety.ts';
 import type { AppContext } from './context.ts';
 
 /** The environment a call is for, resolved from its `environment` argument. */
@@ -56,6 +56,11 @@ export interface ToolDefinition<In extends Shape = Shape, Out extends Shape = Sh
   description: string;
   /** What the environment's settings must allow (see safety.ts). */
   access: Access;
+  /**
+   * A Service Automation tool (it needs no login and no gateway): its area, whose read flag is
+   * checked; "argument": the area is the argument `area`; "plan": the tool checks the area of its plan.
+   */
+  area?: Area | 'argument' | 'plan';
   /** Whether the tool takes `environment` (added to the input schema by register()). */
   environment: WithEnvironment;
   input: In;
@@ -212,6 +217,12 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
       if (tool.environment && environmentName !== null) {
         environment = resolveEnvironment(context, environmentName);
         requireAccess(context.config, environment.name, environment.config, tool.access);
+        // The session and browser tools (access none) need no gateway; the others are Provisioning
+        // tools. Not logged in: the tool itself says so, when it needs the session.
+        if (tool.area) {
+          const area = tool.area === 'argument' ? (args.area as Area) : tool.area;
+          if (area !== 'plan') requireArea(environment.name, environment.config, area, 'read');
+        } else if (tool.access !== 'none' && environment.session.loggedIn) await environment.client.ensureGateway();
       }
       const progressToken = extra._meta?.progressToken;
       const call: ToolCall<Record<string, unknown>, boolean> = {

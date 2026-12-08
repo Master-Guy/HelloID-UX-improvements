@@ -4,11 +4,13 @@ import { parseConfig } from '../src/config.ts';
 import {
   HelloIdClient,
   HelloIdHttpError,
+  NoGatewayError,
   NotLoggedInError,
   requestToken,
   SessionExpiredError,
 } from '../src/helloid/client.ts';
 import { CookieJar, EnvironmentSession } from '../src/helloid/session.ts';
+import { RefusedError } from '../src/safety.ts';
 import { BOOTSTRAP_GATEWAY, type FakeHelloId, SESSION_COOKIE, startFakeHelloId } from './fake-helloid.ts';
 
 let fake: FakeHelloId;
@@ -183,6 +185,39 @@ describe('gateway discovery', () => {
     const client = new HelloIdClient('training', config, new EnvironmentSession('training', config.baseUrl));
     assert.equal(await client.discoverGateway(), 'https://configured-gateway.example.test');
     assert.equal(fake.state.portalRequests.length, 0);
+  });
+
+  it('looks the gateway up at the first request when the login did not find it, once', async () => {
+    const config = environment(fake.gatewayUrl);
+    const session = new EnvironmentSession('training', config.baseUrl);
+    const cookies = [{ name: SESSION_COOKIE, value: 'valid', domain: '127.0.0.1', path: '/' }];
+    session.establish(cookies, fake.issueToken(3600), undefined);
+    const client = new HelloIdClient('training', config, session);
+    await Promise.all([1, 2].map(() => client.gatewayJson({ path: '/service/test/items' })));
+    assert.equal(session.gateway, fake.gatewayUrl);
+  });
+
+  it('refuses gateway requests when there is none, and stays logged in', async () => {
+    const config = environment(null);
+    const session = new EnvironmentSession('training', config.baseUrl);
+    const cookies = [{ name: SESSION_COOKIE, value: 'valid', domain: '127.0.0.1', path: '/' }];
+    session.establish(cookies, fake.issueToken(3600), undefined);
+    const client = new HelloIdClient('training', config, session);
+    fake.state.bootstrapGateway = 'https://cdn-only.example.test';
+    try {
+      await assert.rejects(client.gateway({ path: '/service/test/items' }), (error: unknown) => {
+        assert.ok(error instanceof NoGatewayError);
+        assert.ok(error instanceof RefusedError);
+        assert.match(error.message, /^Refused: the provisioning gateway of 'training' was not found.*Provisioning tools don't work/);
+        return true;
+      });
+      assert.ok(session.loggedIn);
+      assert.equal(fake.state.gatewayRequests.length, 0);
+    } finally {
+      fake.state.bootstrapGateway = BOOTSTRAP_GATEWAY;
+    }
+    await client.ensureGateway();
+    assert.equal(session.gateway, BOOTSTRAP_GATEWAY, 'found when the portal names it later');
   });
 
   it('says to set gatewayUrl when the bootstrap names none', async () => {

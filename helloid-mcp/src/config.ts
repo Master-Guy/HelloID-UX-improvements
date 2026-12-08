@@ -1,5 +1,6 @@
 // config.json: loaded and validated at start. The server refuses to start on an invalid config and
-// says which field is wrong.
+// says which field is wrong. Unknown keys are refused (z.strictObject everywhere), so a mistyped flag
+// is never silently ignored.
 
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
@@ -53,13 +54,23 @@ const httpUrl = z
 
 const nonEmpty = z.string().trim().min(1, 'must not be empty');
 
+/** The areas of Service Automation, each with allowRead<Area> and allowWrite<Area>. */
+export const AREAS = ['Automation', 'DelegatedForms', 'DynamicForms', 'SelfService'] as const;
+export type Area = (typeof AREAS)[number];
+
+/** The credentials of the public API: only ever sent to baseUrl. */
+const apiSchema = z.strictObject({
+  key: nonEmpty,
+  secret: nonEmpty,
+});
+
 /** How the login starts: the identity provider to open directly, and a username to pass on. */
 const loginSchema = z.strictObject({
   provider: nonEmpty.optional(),
   username: nonEmpty.optional(),
 });
 
-const environmentSchema = z.object({
+const environmentSchema = z.strictObject({
   baseUrl: httpUrl,
   gatewayUrl: httpUrl.nullable().default(null),
   mode: z.enum(MODES),
@@ -71,12 +82,23 @@ const environmentSchema = z.object({
   allowApproveBlocked: z.boolean().default(false),
   allowEnforce: z.boolean().default(false),
   allowDryRun: z.boolean().default(false),
+  /** Reserved: plain-text secrets in an export written to a local file. No tool uses it yet. */
+  allowExportSecrets: z.boolean().default(false),
+  allowReadAutomation: z.boolean().default(false),
+  allowWriteAutomation: z.boolean().default(false),
+  allowReadDelegatedForms: z.boolean().default(false),
+  allowWriteDelegatedForms: z.boolean().default(false),
+  allowReadDynamicForms: z.boolean().default(false),
+  allowWriteDynamicForms: z.boolean().default(false),
+  allowReadSelfService: z.boolean().default(false),
+  allowWriteSelfService: z.boolean().default(false),
+  api: apiSchema.optional(),
   login: loginSchema.optional(),
-});
+}).refine((environment) => !environment.api || environment.baseUrl.startsWith('https:'), { path: ['baseUrl'], message: 'must be https when api is set' });
 
-const configSchema = z.object({
+const configSchema = z.strictObject({
   server: z
-    .object({
+    .strictObject({
       host: z
         .string()
         .default(DEFAULT_HOST)
@@ -84,11 +106,11 @@ const configSchema = z.object({
       port: z.number().int().min(1).max(65535).default(DEFAULT_PORT),
     })
     .default({ host: DEFAULT_HOST, port: DEFAULT_PORT }),
-  auth: z.object({
+  auth: z.strictObject({
     bearerToken: z.string().min(32, 'must be at least 32 characters'),
   }),
   chrome: z
-    .object({
+    .strictObject({
       executablePath: z.string().min(1).default(DEFAULT_CHROME_PATH),
       profileDir: z.string().min(1).default(DEFAULT_PROFILE_DIR),
       /** Close Chrome after a successful login (the sessions stay in memory; a later login opens it again). */
@@ -96,12 +118,12 @@ const configSchema = z.object({
     })
     .default({ executablePath: DEFAULT_CHROME_PATH, profileDir: DEFAULT_PROFILE_DIR, closeAfterLogin: true }),
   audit: z
-    .object({
+    .strictObject({
       dir: z.string().min(1).default(DEFAULT_AUDIT_DIR),
     })
     .default({ dir: DEFAULT_AUDIT_DIR }),
   safety: z
-    .object({
+    .strictObject({
       readOnly: z.boolean().default(false),
     })
     .default({ readOnly: false }),
@@ -134,8 +156,12 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env):
   const result = configSchema.safeParse(raw);
   if (!result.success) {
     const lines = result.error.issues.map((issue) => {
-      const path = issue.path.map(String).join('.') || '(root)';
-      return `  ${path}: ${issue.message}`;
+      const path = issue.path.map(String).join('.');
+      if (issue.code === 'unrecognized_keys') {
+        const keys = issue.keys.map((key) => `"${path ? `${path}.` : ''}${key}"`).join(', ');
+        return `  ${path || '(root)'}: unknown key ${keys} (mistyped, or not a setting of this version)`;
+      }
+      return `  ${path || '(root)'}: ${issue.message}`;
     });
     throw new ConfigError(`config.json is not valid:\n${lines.join('\n')}`);
   }

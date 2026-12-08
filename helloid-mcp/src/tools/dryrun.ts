@@ -31,7 +31,7 @@ import { valueAt } from '../changes/paths.ts';
 import { cachebust, DRYRUN_PATHS, GATEWAY, TAKE_ALL } from '../helloid/endpoints.ts';
 import { inBatches, NotFoundError, rowsOf } from '../helloid/exports.ts';
 import { errorMessage } from '../log.ts';
-import { isPlainObject, maskTargetConfiguration, RefusedError, SECRET_MASK, SECRET_NAME } from '../safety.ts';
+import { isPlainObject, isSecretEntryValue, maskTargetConfiguration, RefusedError, SECRET_MASK, SECRET_NAME } from '../safety.ts';
 import { codeOf, codeOrLabel, OPERATION_LABELS } from './actions.ts';
 import type { AppContext } from './context.ts';
 import {
@@ -89,16 +89,19 @@ interface LoadedSystem {
   secrets: string[];
 }
 
-/** The values of a configuration that the export masks (password fields, secret names). */
+/** The values of a configuration that the export masks (password fields, secret names, secret entries). */
 export function secretValuesOf(configuration: Any): string[] {
   const masked = maskTargetConfiguration(configuration);
   const found: string[] = [];
-  const walk = (raw: Any, hidden: Any) => {
+  const walk = (raw: Any, hidden: Any): void => {
+    // (the mask leaves the items of a list where they are)
+    if (Array.isArray(raw) && Array.isArray(hidden)) return raw.forEach((item, i) => walk(item, hidden[i]));
     if (!isPlainObject(raw) || !isPlainObject(hidden)) return;
     for (const [key, value] of Object.entries(raw)) {
       const other = (hidden as Any)[key];
+      if (Array.isArray(value) && Array.isArray(other)) found.push(...value.filter((v, i): v is string => typeof v === 'string' && other[i] === SECRET_MASK && v !== SECRET_MASK && v.length >= 3));
       if (typeof value === 'string' && value !== SECRET_MASK && other === SECRET_MASK && value.length >= 3) found.push(value);
-      else if (isPlainObject(value)) walk(value, other);
+      else walk(value, other);
     }
   };
   walk(configuration, masked);
@@ -119,7 +122,9 @@ function scrub(value: unknown, secrets: string[], key?: string): unknown {
   }
   if (typeof value === 'string') return scrubText(value, secrets);
   if (Array.isArray(value)) return value.map((v) => scrub(v, secrets));
-  if (isPlainObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, scrub(v, secrets, k)]));
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, isSecretEntryValue(value, k, v) ? SECRET_MASK : scrub(v, secrets, k)]));
+  }
   return value;
 }
 

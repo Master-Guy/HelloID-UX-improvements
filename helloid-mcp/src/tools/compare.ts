@@ -7,7 +7,7 @@ import { canonicalKind, CANONICAL_KINDS, type CanonicalKind, ITEM_KINDS, type It
 import { formatPath, itemSegment, type Segment, valueAt } from '../changes/paths.ts';
 import { inBatches } from '../helloid/exports.ts';
 import { errorMessage } from '../log.ts';
-import { isPlainObject, SECRET_MASK, SECRET_NAME } from '../safety.ts';
+import { isPlainObject, isSecretEntryValue, SECRET_MASK, SECRET_NAME } from '../safety.ts';
 import type { AppContext } from './context.ts';
 import {
   DEFAULT_LIMIT,
@@ -31,7 +31,7 @@ const kindInput = z.enum(ITEM_KINDS).describe('The kind of item (as helloid_plan
 const unavailableOutput = z.object({ environment: z.string(), reason: z.string() });
 
 /** The environments to read: the ones given (checked), else every logged-in one. */
-function environmentsToRead(context: AppContext, names: string[] | undefined) {
+async function environmentsToRead(context: AppContext, names: string[] | undefined) {
   const wanted = names?.length ? [...new Set(names)] : loggedInEnvironments(context);
   const ready: ResolvedEnvironment[] = [];
   const unavailable: Array<{ environment: string; reason: string }> = [];
@@ -40,7 +40,10 @@ function environmentsToRead(context: AppContext, names: string[] | undefined) {
       const environment = environmentWithAccess(context, name, 'read');
       const state = environment.session.state;
       if (state !== 'logged-in') unavailable.push({ environment: name, reason: state === 'expired' ? 'the session has expired: helloid_login' : 'not logged in: helloid_login' });
-      else ready.push(environment);
+      else {
+        await environment.client.ensureGateway();
+        ready.push(environment);
+      }
     } catch (error) {
       unavailable.push({ environment: name, reason: errorMessage(error) });
     }
@@ -149,7 +152,7 @@ async function runCompare(call: { args: Any; signal: AbortSignal }, context: App
     form = 'environments';
     kind = canonicalKind(call.args.kind);
     if (!KINDS[kind].single && !call.args.name) throw new Error(`Give the name of the ${KINDS[kind].label} to compare across environments.`);
-    const { ready, unavailable: notReady } = environmentsToRead(context, call.args.environments);
+    const { ready, unavailable: notReady } = await environmentsToRead(context, call.args.environments);
     unavailable = notReady;
     for (const environment of ready) sides.push({ label: environment.name, environment, kind, by: { name: call.args.name } });
     if (ready.length < 2 && !call.args.environments) throw new Error('Fewer than two environments are logged in: log in to more, or name the environments.');
@@ -234,7 +237,7 @@ const cut = (line: string) => {
 
 type Found = { path: string; line: number | null; text: string; before: string | null; after: string | null };
 
-/** Every value of a document that matches (never a secret: masked values and secret names are skipped). */
+/** Every value of a document that matches (never a secret: masked values, secret names and secret entries are skipped). */
 export function searchDocument(doc: Any, test: (text: string) => boolean): Found[] {
   const found: Found[] = [];
   const walk = (value: Any, at: Segment[], key: string | undefined) => {
@@ -267,6 +270,7 @@ export function searchDocument(doc: Any, test: (text: string) => boolean): Found
       for (const [k, inner] of Object.entries(value)) {
         if (!at.length && HEADER_KEYS.has(k)) continue;
         if (SECRET_NAME.test(k) && !isPlainObject(inner) && !Array.isArray(inner)) continue;
+        if (isSecretEntryValue(value, k, inner)) continue;
         walk(inner, [...at, { key: k }], k);
       }
     }
@@ -326,7 +330,7 @@ async function runSearch(call: { args: Any; signal: AbortSignal; progress(p: num
     test = (text) => (caseSensitive ? text : text.toLowerCase()).includes(needle);
   }
   const kinds: CanonicalKind[] = call.args.kinds?.length ? [...new Set((call.args.kinds as ItemKind[]).map(canonicalKind))] : [...CANONICAL_KINDS];
-  const { ready, unavailable } = environmentsToRead(context, call.args.environments);
+  const { ready, unavailable } = await environmentsToRead(context, call.args.environments);
   if (!ready.length) throw new Error(`No environment to search${unavailable.length ? `: ${unavailable.map((u) => `${u.environment} (${u.reason})`).join(', ')}` : ' (log in first)'}.`);
   const matches: Array<z.infer<typeof matchOutput>> = [];
   const searched: Array<{ environment: string; items: number }> = [];
