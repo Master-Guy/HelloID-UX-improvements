@@ -138,7 +138,11 @@ export function installImportRoutes(fake: FakeHelloId, data: Fixture): Fixture {
     return ok();
   });
   const retrieve = exact('/service/provisioning-api/api/target-systems/snapshots/create/(ID)');
-  route('POST', retrieve, () => ok());
+  // (data.retrievable: the permissions the target system has, that HelloID gets on retrieving them)
+  route('POST', retrieve, () => {
+    if (Array.isArray(data.retrievable)) data.entitlements.push(...data.retrievable.splice(0));
+    return ok();
+  });
 
   // Notifications
   route('POST', '/service/notifications/api/notifications', (r) => {

@@ -26,7 +26,9 @@ import {
   restoreValues,
   RULE_ENTITLEMENT_FIELDS,
   ruleEntitlement,
+  rowsOf,
   sameAgentSelection,
+  sameText,
   secretsNote,
   warn,
 } from './common.ts';
@@ -784,6 +786,26 @@ export function targetSystemImport(env: PlannerEnv) {
       (list.filter((a) => sameName(a, entitlement)).length === 1 ? list.find((a) => sameName(a, entitlement)) : undefined);
 
     const readRule = (ruleId: string) => fetchFromGateway(IMPORT_PATHS.rule(ruleId));
+    // A rule of the file whose ID isn't here (another environment): the one of the same name here,
+    // when there is just one. null: none; { several } or { error }: not linked
+    let ruleList: Any[] | null = null;
+    const findRule = async (fileRule: Any): Promise<Any> => {
+      try {
+        return await readRule(fileRule.ruleId);
+      } catch {
+        // (not here by its ID)
+      }
+      try {
+        ruleList ??= rowsOf(
+          await sendToGateway(`${IMPORT_PATHS.rules}/overview`, 'POST', { search: '', skip: 0, take: FETCH_ALL_TAKE, published: true, draft: true }),
+        );
+      } catch (e: Any) {
+        return { error: e?.message ?? String(e) };
+      }
+      const named = ruleList.filter((row) => row?.ruleId && sameText(row.name, fileRule.ruleName));
+      if (named.length > 1) return { several: named.length };
+      return named.length ? readRule(named[0].ruleId) : null;
+    };
     const ofSystem = (rule: Any): Any[] => ((rule.entitlements ?? []) as Any[]).filter((e) => e?.systemIdentifier === system.systemId);
     const withEntitlements = (rule: Any, add: Any[], remove: Any[] = []) => ({
       ...rule,
@@ -791,14 +813,28 @@ export function targetSystemImport(env: PlannerEnv) {
     });
 
     const plans: Any[] = [];
+    /** the rules here that the file's rules are (IDs) */
+    const linked = new Set<string>();
+    /** permissions of rules that aren't here, that the system doesn't have (yet): retrieved too, for business rules imported after this */
+    const unfound: Any[] = [];
     for (const fileRule of fileRules) {
-      let rule: Any;
-      try {
-        rule = await readRule(fileRule.ruleId);
-      } catch {
-        if (fileRule.entitlements.length) notes.push(`"${fileRule.ruleName}": the rule is not in this HelloID environment`);
+      const rule = await findRule(fileRule);
+      if (!rule?.ruleId) {
+        if (fileRule.entitlements.length) {
+          notes.push(
+            `"${fileRule.ruleName}": ${
+              rule?.several
+                ? `${rule.several} rules here have this name, so none of them was linked`
+                : rule?.error
+                  ? `HelloID did not return the list of business rules (${rule.error})`
+                  : 'the rule is not in this HelloID environment (not by its ID, nor by its name)'
+            }`,
+          );
+          unfound.push(...(fileRule.entitlements as Any[]).filter((e) => e?.type === 'Permission' && !here(e)));
+        }
         continue;
       }
+      linked.add(rule.ruleId);
       const wanted: Any[] = [];
       (fileRule.entitlements as Any[]).forEach((entitlement) => {
         const found = here(entitlement);
@@ -819,7 +855,7 @@ export function targetSystemImport(env: PlannerEnv) {
     if (!created) {
       const overview = await fetchFromGateway(IMPORT_PATHS.entitlementsOverview(system.systemId, FETCH_ALL_TAKE));
       for (const row of (overview.pageData ?? []) as Any[]) {
-        if (fileRules.some((r) => r.ruleId === row.ruleId) || !RULE_ENTITLEMENT_FIELDS.some((f) => row[f] === true)) continue;
+        if (linked.has(row.ruleId) || !RULE_ENTITLEMENT_FIELDS.some((f) => row[f] === true)) continue;
         const rule = await readRule(row.ruleId);
         if (ofSystem(rule).length) plans.push({ rule, add: [], remove: ofSystem(rule) });
       }
@@ -864,7 +900,7 @@ export function targetSystemImport(env: PlannerEnv) {
       });
 
     const missingPermissions = () => missing.filter((m) => m.entitlement.type === 'Permission');
-    if (!missingPermissions().length) return result;
+    if (!missingPermissions().length && !unfound.length) return result;
     const configuration = data.configuration ?? {};
     const leftOut = hasMask(configuration);
     if (created && leftOut) {
@@ -877,7 +913,10 @@ export function targetSystemImport(env: PlannerEnv) {
     let failed = false;
     requests.push({
       name: 'Retrieve the permissions of the system',
-      changes: ['lets HelloID retrieve the permissions of the system now (HelloID gives up after 30 seconds)'],
+      changes: [
+        'lets HelloID retrieve the permissions of the system now (HelloID gives up after 30 seconds)',
+        ...(unfound.length ? ['also for rules that are not here yet: a business rule file imported after this links them'] : []),
+      ],
       run: async (id: string) => {
         try {
           await sendToGateway(IMPORT_PATHS.retrievePermissions(id), 'POST', {});
@@ -888,12 +927,14 @@ export function targetSystemImport(env: PlannerEnv) {
         }
         retrieved = await readAvailable();
         const deadline = env.now() + RETRIEVE_WAIT_MS;
-        while (missing.some((m) => !here(m.entitlement, retrieved)) && env.now() < deadline) {
+        const waitFor = [...missing.map((m) => m.entitlement), ...unfound];
+        while (waitFor.some((e) => !here(e, retrieved)) && env.now() < deadline) {
           await env.sleep(RETRIEVE_POLL_MS);
           retrieved = await readAvailable();
         }
       },
     });
+    if (!missingPermissions().length) return result;
     requests.push({
       name: 'Link the retrieved permissions in business rules (drafts)',
       changes: missingPermissions().flatMap((m) => describe(m.name, '+', [m.entitlement])),

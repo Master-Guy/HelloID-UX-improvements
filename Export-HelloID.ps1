@@ -8,14 +8,17 @@
 
 .DESCRIPTION
     Logs in to the HelloID admin portal with a local admin account (/authentication/admlogin,
-    without MFA), gets the portal's Bearer token, and exports what the parameters name. Each type
-    goes to a subfolder of its own in -OutputFolder, one file per item: "<name> - <ID> - <date>.json".
+    without MFA), gets the portal's Bearer token, and exports what the parameters name. Provisioning
+    goes to "Provisioning\" in -OutputFolder, Service Automation to "Service Automation\". There, each
+    type goes to a subfolder of its own, one file per item: "<name> - <ID>.json". An export again
+    writes over the files of the items it finds; the file of an item that is gone stays.
 
     Types with names take one or more patterns: "*" for all, "*customer*" for those whose name
     has "customer" in it, or an exact name. A pattern without * or ? is an exact name.
+    Provisioning, in Provisioning\:
       -TargetSystems               TargetSystems\       as the Export button: the configuration,
-                                                        agents, business rules, notifications and
-                                                        the systems that use it
+                                                        agents, the entitlements of business rules,
+                                                        notifications and the systems that use it
       -SourceSystems               SourceSystems\       as the Export button of a source system
       -BusinessRules               BusinessRules\       each rule in full (published and drafts)
       -ToxicPolicies               ToxicPolicies\       each policy, with the names of its entitlements
@@ -33,11 +36,11 @@
                                                         (personal data!)
       -ReconciliationConfiguration ReconciliationConfiguration\  the schedule, the settings per
                                                         system and the exclusions
-    -All exports everything of Provisioning, and with -ApiCredential Service Automation too. Without
-    any of these, nothing is exported.
+    -AllProvisioning exports everything of Provisioning (needs no API key).
 
-    Service Automation, with patterns too, is read through HelloID's public API, with -ApiCredential.
-    It needs no admin account, and the script only reads: it can't change or import anything there.
+    Service Automation, in Service Automation\, with patterns too, is read through HelloID's public
+    API, with -ApiCredential. It needs no admin account, and the script only reads: it can't change
+    or import anything there.
       -Variables                   Variables\           each variable of the library
       -DelegatedForms              DelegatedForms\      each delegated form, with its task
       -DelegatedFormCategories     DelegatedFormCategories\
@@ -52,8 +55,14 @@
       -AllServiceAutomation        all of these, and nothing of Provisioning
     These files have "source": "publicApi". Directory users are not exported.
 
-    Secrets are written as "***", unless -IncludeSecrets is given. Scripts are exported as they are:
-    the script warns about lines that look like they have a secret in them.
+    -All exports everything: all of Provisioning and all of Service Automation, so it needs both the
+    admin account and the API key. Without any of these parameters, nothing is exported.
+
+    Secrets are written as "***", unless -IncludeSecrets is given. In the scripts of Service Automation,
+    a text after a name that says it is a secret ($password = "..."), the text of ConvertTo-SecureString
+    and a Basic or Bearer token are written as "***" too, as the MCP server does. Other scripts are
+    exported as they are: the script warns about lines that look like they have a secret in them.
+    The files have no export time: an export that finds nothing changed writes the same contents.
 
 .PARAMETER Domain
     The HelloID environment, e.g. "customer.helloid.com" (with or without https://).
@@ -66,14 +75,17 @@
     when left out. Not used for Provisioning.
 
 .PARAMETER All
-    Everything: all items of every type, and every settings page. Of Service Automation only when
-    -ApiCredential is given.
+    Everything: -AllProvisioning and -AllServiceAutomation together. Asks for the admin account and
+    the API key when they are left out.
+
+.PARAMETER AllProvisioning
+    All items of every type of Provisioning, and every settings page; nothing of Service Automation.
 
 .PARAMETER AllServiceAutomation
     All items of every type of Service Automation.
 
 .PARAMETER OutputFolder
-    Where the subfolders go. Default: the current folder.
+    Where the folders "Provisioning" and "Service Automation" go. Default: the current folder.
 
 .PARAMETER IncludeSecrets
     Also write the values of secrets (passwords, client secrets, ...) to the files.
@@ -84,6 +96,9 @@
 
 .EXAMPLE
     ./Export-HelloID.ps1 -Domain customer.helloid.com -All -OutputFolder D:\Exports
+
+.EXAMPLE
+    ./Export-HelloID.ps1 -Domain customer.helloid.com -AllProvisioning -OutputFolder D:\Exports
 
 .EXAMPLE
     ./Export-HelloID.ps1 -Domain customer.helloid.com -TargetSystems 'Microsoft Entra ID', *AFAS* -BusinessRules *
@@ -119,6 +134,7 @@ param(
     [switch] $ReconciliationConfiguration,
 
     [switch] $All,
+    [switch] $AllProvisioning,
 
     [string] $OutputFolder = (Get-Location).Path,
 
@@ -148,7 +164,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-11-30.4'
+$ScriptVersion = '2026-12-11.2'
 $ExportedBy = "Export-HelloID.ps1 $ScriptVersion"
 
 #region Settings
@@ -539,15 +555,17 @@ function Get-Agents([string] $Id) {
 
 # The business rules with an entitlement for the system, in full, with only their entitlements
 # for this system
+# The rules with an entitlement of the system: only what the import of a target system reads (the ID,
+# the name and the entitlements of this system). The rest of a rule is in its own file (-BusinessRules),
+# so a change of a rule's condition doesn't change the files of the systems.
 function Get-Rules($System, [string] $Id) {
     $overview = Invoke-HelloIDApi "/api/connectors/shared/rules/published/$Id/entitlements-overview?skip=0&take=$Take"
     $rules = New-List
     foreach ($row in (Get-Value $overview 'pageData')) {
         if ($null -eq $row -or -not ($RuleEntitlementFields | Where-Object { (Get-Value $row $_) -eq $true })) { continue }
-        $rule = ConvertTo-Ordered $row
+        $rule = [ordered]@{ ruleId = $row.ruleId; ruleName = $row.ruleName }
         try {
             $read = Invoke-HelloIDApi "/service/rules/api/rules/$(& $escapeId $row.ruleId)" -Cached
-            foreach ($name in 'description', 'categories', 'published', 'hasDraft', 'condition') { $rule[$name] = Get-Value $read $name }
             $rule.entitlements = @((Get-Value $read 'entitlements') |
                 Where-Object { $null -ne $_ -and (Get-Value $_ 'systemIdentifier') -eq $System.systemId })
         }
@@ -734,7 +752,6 @@ function Get-SystemExport($System, $Systems) {
     }
 
     $export = [ordered]@{
-        exportedAt         = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
         exportedFrom       = $script:BaseUrl
         exportedBy         = $ExportedBy
         secretsIncluded    = [bool]$IncludeSecrets
@@ -806,7 +823,6 @@ function Select-ByName($Items, [string[]] $Patterns, [scriptblock] $NameOf, [str
 # What every file starts with
 function New-ExportHeader([string] $Contents, [switch] $Secrets) {
     $header = [ordered]@{
-        exportedAt   = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
         exportedFrom = $script:BaseUrl
         exportedBy   = $ExportedBy
         contents     = $Contents
@@ -815,15 +831,15 @@ function New-ExportHeader([string] $Contents, [switch] $Secrets) {
     return $header
 }
 
-# Writes the file "<name> - <ID> - <date>.json" (without an ID: "<name> - <date>.json") in the
-# type's subfolder; returns its path
+# Writes the file "<name> - <ID>.json" (without an ID: "<name>.json") in the type's subfolder of
+# its part ($script:Part: "Provisioning" or "Service Automation"), over the one of an earlier
+# export; returns its path
 function Save-Export([string] $Folder, [string] $Name, [string] $Id, $Data) {
-    $directory = Join-Path $OutputFolder $Folder
-    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory | Out-Null }
+    $directory = Join-Path $OutputFolder $script:Part $Folder
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
     $safe = (([string]$Name).Trim() -replace '[\\/:*?"<>|]+', '_').Trim()
     if (-not $safe) { $safe = 'unnamed' }
-    $date = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
-    $file = Join-Path $directory $(if ($Id) { "$safe - $Id - $date.json" } else { "$safe - $date.json" })
+    $file = Join-Path $directory $(if ($Id) { "$safe - $Id.json" } else { "$safe.json" })
     [System.IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject $Data -Depth 100), [System.Text.UTF8Encoding]::new($false))
     return $file
 }
@@ -1120,7 +1136,7 @@ function Get-ApiLabel([string] $Path, $Item, [int] $Index) {
 # Lines that look like they have a secret in them. Scripts are free text: these are only
 # reported, by their line numbers, never with what they say.
 $InlineSecret = @(
-    '(?i)(secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\w.\-''"\]]*\s*[:=]\s*(\[\w+\]\s*)?["''](?!\s*(\$|\{\{|["'']|https?://[^\s@"'']*["'']))[^"'']{3,}["'']'
+    '(?i)(secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\w.\-''"\]]*\s*[:=]\s*(\[\w+\]\s*)?["''](?!\s*(\$|\{\{|["'']|\*\*\*["'']|(?![^"'']*[?&#;][\w-]*(secret|passw|pwd|token|key|sig|signature|code|credential)[\w-]*=)https?://[^\s@"'']*["'']))[^"'']{3,}["'']'
     '(?i)(client_secret|passw(or)?d|pwd|api[-_]?key|token)=(?![$"''{%\s])[^\s;&"'']{4,}'
     '(?i)ConvertTo-SecureString\s+(-String\s+)?["''](?![$"''])'
     '(?i)\b(Basic|Bearer)\s+[a-z0-9+/_.=-]{16,}'
@@ -1143,6 +1159,65 @@ function Find-InlineSecrets($Value, [string] $Path, $Found) {
     }
 }
 
+# Secret texts in scripts, found and masked as the MCP server does it (helloid-mcp/src/serviceautomation/
+# secrets.ts, keep them the same): a quoted text after a name that says it is a secret ($password = "...",
+# -Token '...', "apiKey": "..."), on the same line; the text of ConvertTo-SecureString; and what follows
+# Basic or Bearer. Not: an empty text, only a variable, a {{placeholder}} of HelloID, or a URL without a
+# user or password in it and without a secret in its query.
+$ScriptSecretPatterns = @(
+    [regex]::new('((?:\$(?:\w+:)?|[-."''])?\b[\w-]*(?:secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\w-]*["'']?' +
+        '(?:[ \t]*[=:][ \t]*|[ \t]+)(?:\[[\w.]+\][ \t]*)?(?:ConvertTo-SecureString[ \t]+(?:-String[ \t]+)?)?)' +
+        '(?:"((?:[^"\r\n\x60]|\x60.|"")*)"|''((?:[^''\r\n]|'''')*)'')', 'IgnoreCase, ECMAScript')
+    [regex]::new('(ConvertTo-SecureString[ \t]+(?:-String[ \t]+)?)(?:"([^"\r\n]*)"|''([^''\r\n]*)'')', 'IgnoreCase, ECMAScript')
+    [regex]::new('((?:Basic|Bearer)\s+)([A-Za-z0-9+/=_.-]{16,}|\*{3})', 'ECMAScript')
+)
+function Test-PlainScriptText([string] $Text) {
+    $Text.Trim() -eq '' -or $Text -cmatch '^\$[\w:.()[\]{}$]+$' -or $Text -match '^\{\{.*\}\}$' -or
+        ($Text -match '^https?://[^\s@]*$' -and $Text -notmatch '[?&#;][\w-]*(secret|passw|pwd|token|key|sig|signature|code|credential)[\w-]*=')
+}
+# Where the secret texts of a script are: start and end, in order
+function Get-ScriptSecrets([string] $Script) {
+    $found = New-List
+    foreach ($pattern in $ScriptSecretPatterns) {
+        foreach ($match in $pattern.Matches($Script)) {
+            $group = if ($match.Groups[2].Success) { $match.Groups[2] } else { $match.Groups[3] }
+            $start = $group.Index
+            $end = $start + $group.Length
+            if (Test-PlainScriptText $group.Value) { continue }
+            if ($found | Where-Object { $start -lt $_.End -and $end -gt $_.Start }) { continue }
+            $found.Add([PSCustomObject]@{ Start = $start; End = $end })
+        }
+    }
+    return , @($found | Sort-Object Start)
+}
+# The keys that hold a script, and the variable of a task with its script
+function Test-ScriptKey($Parent, [string] $Key) {
+    $Key -match '^(script|powerShellScript)$' -or ($Key -eq 'value' -and [string](Get-Value $Parent 'name') -eq 'powerShellScript')
+}
+# Writes the secret texts in the scripts of a copy of an item as "***"; adds { field, lines } to $Found
+function Hide-ScriptSecrets($Value, [string] $Path, $Found) {
+    if ($Value -is [array]) {
+        for ($i = 0; $i -lt $Value.Count; $i++) { Hide-ScriptSecrets $Value[$i] "$Path[$(Get-ApiLabel $Path $Value[$i] $i)]" $Found }
+        return
+    }
+    if (-not (Test-PlainObject $Value)) { return }
+    foreach ($property in $Value.PSObject.Properties) {
+        $at = if ($Path) { "$Path.$($property.Name)" } else { $property.Name }
+        if (-not ($property.Value -is [string] -and (Test-ScriptKey $Value $property.Name))) { Hide-ScriptSecrets $property.Value $at $Found; continue }
+        $script = $property.Value
+        $secrets = Get-ScriptSecrets $script
+        if (-not $secrets.Count) { continue }
+        $Found.Add([ordered]@{ field = $at; lines = @($secrets | ForEach-Object { $script.Substring(0, $_.Start).Split("`n").Count } | Select-Object -Unique) })
+        $text = [System.Text.StringBuilder]::new()
+        $from = 0
+        foreach ($secret in $secrets) {
+            [void]$text.Append($script.Substring($from, $secret.Start - $from)).Append($ExportMask)
+            $from = $secret.End
+        }
+        $property.Value = $text.Append($script.Substring($from)).ToString()
+    }
+}
+
 # The file of an item. "source" says the item is as the public API has it, which differs from the
 # admin pages. -Refer adds what it refers to; -LeftOut are properties about persons.
 function New-ApiExport([string] $Type, $Item, [scriptblock] $Refer, [string[]] $LeftOut, [string[]] $Notes) {
@@ -1157,6 +1232,13 @@ function New-ApiExport([string] $Type, $Item, [scriptblock] $Refer, [string[]] $
     Hide-ApiSecrets $copy '' $secrets -Form:($Type -eq 'dynamicForm')
     $possible = New-List
     Find-InlineSecrets $copy '' $possible
+    $masked = New-List
+    if (-not $IncludeSecrets) { Hide-ScriptSecrets $copy '' $masked }
+    # (possibleSecrets: the lines of both; masked or not, the warning says)
+    foreach ($entry in $masked) {
+        $same = $possible | Where-Object { $_.field -eq $entry.field } | Select-Object -First 1
+        if ($same) { $same.lines = @(@($same.lines) + @($entry.lines) | Sort-Object -Unique) } else { $possible.Add($entry) }
+    }
 
     $export = New-ExportHeader $Type -Secrets
     $export.source = 'publicApi'
@@ -1167,8 +1249,18 @@ function New-ApiExport([string] $Type, $Item, [scriptblock] $Refer, [string[]] $
     $export.secrets = $secrets
     if ($possible.Count) {
         $export.possibleSecrets = $possible
-        $where = ($possible | ForEach-Object { "$($_.field) line $($_.lines -join ', ')" }) -join '; '
-        Write-Warning "$Type ""$($export.name)"" may have a secret in its text, which is in the file as it is: $where"
+        $describe = { param($list) ($list | ForEach-Object { "$($_.field) line $($_.lines -join ', ')" }) -join '; ' }
+        if ($masked.Count) {
+            Write-Warning "$Type ""$($export.name)"" has a secret in plain text in a script, written as ""$ExportMask"" (use a secret variable instead): $(& $describe $masked)"
+        }
+        $asItIs = @(foreach ($entry in $possible) {
+            $done = @(($masked | Where-Object { $_.field -eq $entry.field }).lines)
+            $left = @($entry.lines | Where-Object { $_ -notin $done })
+            if ($left.Count) { [ordered]@{ field = $entry.field; lines = $left } }
+        })
+        if ($asItIs.Count) {
+            Write-Warning "$Type ""$($export.name)"" may have a secret in its text, which is in the file as it is: $(& $describe $asItIs)"
+        }
     }
     if ($LeftOut) { $export.leftOut = $LeftOut }
     if ($Notes) { $export.notes = $Notes }
@@ -1186,7 +1278,7 @@ function Export-ApiItems([string] $Type, [string] $Label, [string] $Plural, [str
 #endregion Public API
 
 #region Types
-# <name> - <system ID> - <date>.json, like the Export button
+# <name> - <system ID>.json, like the Export button (without the date, and of the rules only what its import reads)
 function Export-TargetSystems([string[]] $Patterns) {
     # (A function's list in parentheses: piped item by item)
     $systems = @((Invoke-HelloIDApi '/service/provisioning-api/api/target-systems?showReferenceSystems=true' -Cached) |
@@ -1583,25 +1675,25 @@ $apiNamed = [ordered]@{
     Groups                  = 'Export-Groups'
     AgentPools              = 'Export-AgentPools'
 }
-# What to export: what the parameters name, or with -All everything (a type that is given keeps
-# its own patterns)
+# What to export: what the parameters name, or with -AllProvisioning, -AllServiceAutomation or
+# -All (both) everything of that part (a type that is given keeps its own patterns)
+$allProvisioning = $All -or $AllProvisioning
+$allServiceAutomation = $All -or $AllServiceAutomation
 $patterns = [ordered]@{}
 foreach ($name in $named.Keys) {
     $given = Get-Variable -Name $name -ValueOnly
-    if ($given) { $patterns[$name] = $given } elseif ($All) { $patterns[$name] = @('*') }
+    if ($given) { $patterns[$name] = $given } elseif ($allProvisioning) { $patterns[$name] = @('*') }
 }
-$pages = @($settings.Keys | Where-Object { $All -or (Get-Variable -Name $_ -ValueOnly) })
-# Service Automation: what the parameters name, or with -AllServiceAutomation everything; with -All
-# only when there is an API credential
+$pages = @($settings.Keys | Where-Object { $allProvisioning -or (Get-Variable -Name $_ -ValueOnly) })
 $apiPatterns = [ordered]@{}
 foreach ($name in $apiNamed.Keys) {
     $given = Get-Variable -Name $name -ValueOnly
-    if ($given) { $apiPatterns[$name] = $given }
-    elseif ($AllServiceAutomation -or ($All -and $ApiCredential)) { $apiPatterns[$name] = @('*') }
+    if ($given) { $apiPatterns[$name] = $given } elseif ($allServiceAutomation) { $apiPatterns[$name] = @('*') }
 }
 $provisioning = $patterns.Count -or $pages.Count
 if (-not $provisioning -and -not $apiPatterns.Count) {
-    throw 'Nothing to export. Name what to export, e.g. -TargetSystems * -BusinessRules *customer*, or give -All. ' +
+    throw 'Nothing to export. Name what to export, e.g. -TargetSystems * -BusinessRules *customer*, or give -All, ' +
+          '-AllProvisioning or -AllServiceAutomation. ' +
           "Types by name: $(($named.Keys | ForEach-Object { "-$_" }) -join ', '). " +
           "Settings pages: $(($settings.Keys | ForEach-Object { "-$_" }) -join ', '). " +
           "Service Automation (with -ApiCredential): $(($apiNamed.Keys | ForEach-Object { "-$_" }) -join ', '), or -AllServiceAutomation."
@@ -1629,6 +1721,7 @@ if ($provisioning) {
         Write-Error "The export of Provisioning failed: $_" -ErrorAction Continue
     }
 }
+$script:Part = 'Provisioning'
 if ($connected) {
     foreach ($name in $patterns.Keys) {
         try { & $named[$name] $patterns[$name] }
@@ -1639,6 +1732,7 @@ if ($connected) {
     }
     foreach ($name in $pages) { & $settings[$name] }
 }
+$script:Part = 'Service Automation'
 foreach ($name in $apiPatterns.Keys) {
     try { & $apiNamed[$name] $apiPatterns[$name] }
     catch {

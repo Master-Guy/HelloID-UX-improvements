@@ -108,8 +108,9 @@ A part you leave out keeps what the system has: a new system keeps what HelloID 
 Besides the configuration, the import sets the agent selection, creates or updates the notifications, and links the business rules:
 
 - Business rules are only ever saved as a **draft**. Publish them yourself in HelloID, which shows what publishing would do.
+- A rule is found by its ID, or else (a file of another environment) by its name. A rule that isn't found that way, or whose name more rules have, is not linked: the import says so.
 - Entitlements are added next to what a rule already has. Entitlements that a rule has for the system but the file doesn't are only taken out when you choose so.
-- Permissions can only be linked once HelloID has retrieved them from the system. The import asks HelloID to do so and waits for them. A new system that was imported without its secrets can't retrieve anything yet: set the secrets and import the same file again.
+- Permissions can only be linked once HelloID has retrieved them from the system. The import asks HelloID to do so and waits for them. It does so too for the permissions of rules that aren't there yet, so that business rules imported after it (as **Import HelloID export files…** does with a target system and business rule files together) get them. A new system that was imported without its secrets can't retrieve anything yet: set the secrets and import the same file again.
 
 Secrets that were left out of the file keep the value the system already has; in a new system they are empty.
 
@@ -282,17 +283,20 @@ A second script, which needs this one, moves PowerShell v2 systems for Microsoft
 
 `Export-HelloID.ps1` exports the configuration of an environment, for automation and backups. It needs PowerShell 7.5 or later. It logs in with a local admin account through `/authentication/admlogin`, which must not have MFA, and uses the portal's own Bearer token. Service Automation is exported through the public API instead, see below.
 
-You name what to export. Types with names take one or more patterns: `*` for all, `*customer*` for the ones with "customer" in their name, or an exact name. The settings pages are switches. `-All` exports everything of Provisioning; without any of these, the script stops and lists them.
+You name what to export. Types with names take one or more patterns: `*` for all, `*customer*` for the ones with "customer" in their name, or an exact name. The settings pages are switches. `-AllProvisioning` exports everything of Provisioning, and `-All` exports everything: Provisioning and Service Automation (see below), so it needs the admin account and the API key. Without any of these, the script stops and lists them.
+
+Provisioning is written to `Provisioning\` in `-OutputFolder`, Service Automation to `Service Automation\`; there, each type has a subfolder of its own.
 
 ```powershell
 ./Export-HelloID.ps1 -Domain customer.helloid.com -All -OutputFolder D:\Exports
+./Export-HelloID.ps1 -Domain customer.helloid.com -AllProvisioning -OutputFolder D:\Exports
 ./Export-HelloID.ps1 -Domain customer.helloid.com -TargetSystems 'Microsoft Entra ID', *AFAS* -BusinessRules * -Credential $credential
 ./Export-HelloID.ps1 -Domain customer.helloid.com -SourceSystems * -SourceConfiguration -PersonLifecycle
 ```
 
-| Parameter | Subfolder | What a file has |
+| Parameter | Subfolder of `Provisioning` | What a file has |
 |---|---|---|
-| `-TargetSystems` | `TargetSystems` | What the Export button saves: the configuration, agents, business rules, notifications and the systems that use it |
+| `-TargetSystems` | `TargetSystems` | What the Export button saves: the configuration, agents, the entitlements of business rules, notifications and the systems that use it |
 | `-SourceSystems` | `SourceSystems` | What the Export button of a source system saves |
 | `-BusinessRules` | `BusinessRules` | One rule in full, published or draft, with the names of the systems of its entitlements |
 | `-ToxicPolicies` | `ToxicPolicies` | One toxic policy, with its entitlements |
@@ -306,7 +310,7 @@ You name what to export. Types with names take one or more patterns: `*` for all
 | `-ExcludedPersons` | `ExcludedPersons` | The persons excluded from provisioning. This is **personal data**. |
 | `-ReconciliationConfiguration` | `ReconciliationConfiguration` | The schedule, the automatic actions per system, and the exclusions |
 
-Files are named `<name> - <ID> - <date>.json`, or `<name> - <date>.json` for a settings page. IDs that point at systems come with their names, as IDs differ per environment. The files of target systems, source systems, notifications and notification systems are the same as those of the Export buttons. The Import buttons and **Import HelloID export files…** read every type of Provisioning.
+Files are named `<name> - <ID>.json`, or `<name>.json` for a settings page, without a date: exporting again writes over the files of the items it finds, so the folder can be kept in git and only real changes show up. The file of an item that is gone stays; delete it yourself. IDs that point at systems come with their names, as IDs differ per environment. The files of target systems, source systems, notifications and notification systems are the same as those of the Export buttons, except that the rules in a target system's file have only what its import reads (the rule's ID and name and its entitlements of that system); the rest of each rule is in its own file (`-BusinessRules`). To restore an empty environment, import the target system files and the business rule files together with **Import HelloID export files…**: the rules are made from their own files, and get the permissions that the target systems retrieve. A target system with secrets left out can't retrieve them before you set its secrets; import its file and the business rule files again after that. The Import buttons and **Import HelloID export files…** read every type of Provisioning.
 
 Secrets are written as `***`, also in lists, unless you add `-IncludeSecrets`. The script finds HelloID's provisioning API server itself; if that fails, give it with `-GatewayUrl`. It lists each file it wrote, warns about an exact name that matches nothing, and ends with exit code 1 when something could not be exported.
 
@@ -320,7 +324,7 @@ $apiCredential = Get-Credential   # API key and secret
 ./Export-HelloID.ps1 -Domain customer.helloid.com -DelegatedForms *AD* -DynamicForms * -ApiCredential $apiCredential
 ```
 
-| Parameter and subfolder | What a file has |
+| Parameter and subfolder of `Service Automation` | What a file has |
 |---|---|
 | `-Variables` | One variable of the library |
 | `-DelegatedForms` | One delegated form with its task |
@@ -333,11 +337,11 @@ $apiCredential = Get-Credential   # API key and secret
 | `-Groups` | One group with what it is linked to, without its members and manager |
 | `-AgentPools` | One agent pool, without who made and changed it |
 
-`-AllServiceAutomation` exports all of these. `-All` exports them along with Provisioning if you give `-ApiCredential`, and only Provisioning if you don't. Directory users are never exported.
+`-AllServiceAutomation` exports all of these, and `-All` exports them along with all of Provisioning. Directory users are never exported.
 
 The files have `"source": "publicApi"`, as the public API has other shapes than the admin pages. The userscript's imports do not read these files. `references` lists what an item points at, by ID and name.
 
-Values are written as `***` when HelloID marks them as a secret or when their name says they are one; `secrets` lists them. Scripts are exported as they are. The script warns about lines that look like they have a secret in them, by name and line number only, and lists them in `possibleSecrets`. It can't find all of them, so check scripts before you share a file.
+Values are written as `***` when HelloID marks them as a secret or when their name says they are one; `secrets` lists them. In the scripts of Service Automation, a text after a name that says it is a secret (`$password = "..."`, `-Token '...'`), the text of `ConvertTo-SecureString` and a Basic or Bearer token are written as `***` too, with the same rules as the MCP server; an empty text, only a variable, a `{{placeholder}}` and a URL without credentials stay as they are. Other scripts are exported as they are. The script warns about lines that look like they have a secret in them, by name and line number only, and lists them in `possibleSecrets`, masked or not. It can't find all of them, so check scripts before you share a file. The files have no export time (`exportedAt`), so exporting again when nothing changed gives the same contents.
 
 ### Settings
 

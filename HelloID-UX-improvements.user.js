@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         HelloID UX improvements
-// @version      2026-12-08.1
+// @version      2026-12-11.1
 // @description  Adds custom improvements to the HelloID admin and provisioning interfaces
 // @updateURL    https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
 // @downloadURL  https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
@@ -5251,6 +5251,27 @@
                 ? list.find(a => sameName(a, entitlement)) : undefined);
 
         const readRule = (ruleId) => fetchFromGateway(`${RULES_PATH}/${encodeURIComponent(ruleId)}`);
+        // A rule of the file whose ID isn't here (another environment): the
+        // one of the same name here, when there is just one. null: none;
+        // { several } or { error }: not linked
+        let ruleList = null;
+        const findRule = async (fileRule) => {
+            try {
+                return await readRule(fileRule.ruleId);
+            } catch (e) {
+                console.warn(`[HelloID UX] Import: rule "${fileRule.ruleName}" is not here by its ID`, e);
+            }
+            try {
+                ruleList ??= rowsOf(await sendToGateway(`${RULES_PATH}/overview`, 'POST',
+                    { search: '', skip: 0, take: SETTINGS.fetchAllTake, published: true, draft: true }));
+            } catch (e) {
+                console.warn('[HelloID UX] Import: could not read the business rules', e);
+                return { error: e?.message ?? String(e) };
+            }
+            const named = ruleList.filter(row => row?.ruleId && sameText(row.name, fileRule.ruleName));
+            if (named.length > 1) return { several: named.length };
+            return named.length ? readRule(named[0].ruleId) : null;
+        };
         const ofSystem = (rule) => (rule.entitlements ?? []).filter(e => e?.systemIdentifier === system.systemId);
         const withEntitlements = (rule, add, remove = []) => ({
             ...rule,
@@ -5259,15 +5280,22 @@
 
         // Per rule: what to add, and what the system has that the file doesn't
         const plans = [];
+        const linked = new Set(); // the rules here that the file's rules are (IDs)
+        // Permissions of rules that aren't here, that the system doesn't
+        // have (yet): retrieved too, for business rules imported after this
+        const unfound = [];
         for (const fileRule of fileRules) {
-            let rule;
-            try {
-                rule = await readRule(fileRule.ruleId);
-            } catch (e) {
-                console.warn(`[HelloID UX] Import: could not read rule "${fileRule.ruleName}"`, e);
-                if (fileRule.entitlements.length) notes.push(`"${fileRule.ruleName}": the rule is not in this HelloID environment`);
+            const rule = await findRule(fileRule);
+            if (!rule?.ruleId) {
+                if (fileRule.entitlements.length) {
+                    notes.push(`"${fileRule.ruleName}": ${rule?.several ? `${rule.several} rules here have this name, so none of them was linked`
+                        : rule?.error ? `HelloID did not return the list of business rules (${rule.error})`
+                        : 'the rule is not in this HelloID environment (not by its ID, nor by its name)'}`);
+                    unfound.push(...fileRule.entitlements.filter(e => e?.type === 'Permission' && !here(e)));
+                }
                 continue;
             }
+            linked.add(rule.ruleId);
             const wanted = [];
             fileRule.entitlements.forEach(entitlement => {
                 const found = here(entitlement);
@@ -5289,7 +5317,7 @@
                 `/api/connectors/shared/rules/published/${encodeURIComponent(system.systemId)}/entitlements-overview` +
                 `?skip=0&take=${SETTINGS.fetchAllTake}`);
             for (const row of overview.pageData ?? []) {
-                if (fileRules.some(r => r.ruleId === row.ruleId) || !RULE_ENTITLEMENT_FIELDS.some(f => row[f] === true)) continue;
+                if (linked.has(row.ruleId) || !RULE_ENTITLEMENT_FIELDS.some(f => row[f] === true)) continue;
                 const rule = await readRule(row.ruleId);
                 if (ofSystem(rule).length) plans.push({ rule, add: [], remove: ofSystem(rule) });
             }
@@ -5338,7 +5366,7 @@
 
         // Permissions of the file that the system doesn't have (yet)
         const missingPermissions = () => missing.filter(m => m.entitlement.type === 'Permission');
-        if (!missingPermissions().length) return result;
+        if (!missingPermissions().length && !unfound.length) return result;
         // A new system without its secrets can't reach the target system
         // (a secret that was left out of the file: "***" in it, whatever
         // the file says about its secrets)
@@ -5356,7 +5384,8 @@
         let failed = false; // HelloID could not retrieve them (said in the notes)
         requests.push({
             name: 'Retrieve the permissions of the system',
-            changes: ['lets HelloID retrieve the permissions of the system now (HelloID gives up after 30 seconds)'],
+            changes: ['lets HelloID retrieve the permissions of the system now (HelloID gives up after 30 seconds)',
+                ...(unfound.length ? ['also for rules that are not here yet: a business rule file imported after this links them'] : [])],
             run: async (id) => {
                 try {
                     await sendToGateway(RETRIEVE_PERMISSIONS_PATH(id), 'POST', {});
@@ -5370,12 +5399,14 @@
                 // They are retrieved now; until the list has them, or time is up
                 retrieved = await readAvailable();
                 const deadline = Date.now() + RETRIEVE_WAIT_MS;
-                while (missing.some(m => !here(m.entitlement, retrieved)) && Date.now() < deadline) {
+                const waitFor = [...missing.map(m => m.entitlement), ...unfound];
+                while (waitFor.some(e => !here(e, retrieved)) && Date.now() < deadline) {
                     await new Promise(resolve => setTimeout(resolve, RETRIEVE_POLL_MS));
                     retrieved = await readAvailable();
                 }
             },
         });
+        if (!missingPermissions().length) return result;
         requests.push({
             name: 'Link the retrieved permissions in business rules (drafts)',
             changes: missingPermissions().flatMap(m => describe(m.name, '+', [m.entitlement])),

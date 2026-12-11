@@ -149,6 +149,41 @@ describe('equivalence with the userscript (its own code, run in Node)', () => {
     assert.match(out.server.planned[0]!.details.join('\n'), /- "Employees get Alpha": account/);
   });
 
+  it('target systems: rules of another environment, linked by their name; one not here, its permission retrieved', async () => {
+    const out = await compare('rules by name', (data) => [files.alphaWithOtherRulesFile(data)]);
+    const details = out.server.planned[0]!.details.join('\n');
+    assert.match(details, /\+ "Empty rule": permission "Group Sales" \(Groups\)/);
+    assert.match(details, /also for rules that are not here yet/);
+    assert.match(details, /"Gone rule": the rule is not in this HelloID environment \(not by its ID, nor by its name\)/);
+    assert.ok(!/Link the retrieved permissions/.test(details));
+    assert.ok(out.writes.some((w) => w.includes('snapshots/create/') && w.includes('permissionsOnly=true')));
+    assert.ok(out.writes.some((w) => w.includes(IDS.r3) && w.includes('Group Sales')));
+  });
+
+  it('a restore: a new rule imported after the target system gets the permission it retrieved', async () => {
+    const finance = '88888888-8888-4888-8888-88888888888a';
+    const out = await compare('restore', (data) => [files.alphaWithOtherRulesFile(data), files.goneRuleFile()], {
+      change: (data) => {
+        data.retrievable = [
+          { entitlementId: finance, systemIdentifier: IDS.alpha, type: 3, displayName: 'Group Finance', permissionDefinitionDisplayName: 'Groups', inTargetSystem: true, ruleCount: 0 },
+        ];
+      },
+    });
+    assert.match(out.server.planned.find((e) => e.label.startsWith('"Gone rule"'))!.details.join('\n'), /the entitlements of "Alpha Directory" are linked after it is made/);
+    assert.ok(out.writes.some((w) => w.includes('"name":"Gone rule"') && w.includes(finance)));
+  });
+
+  it('target systems: a rule of another environment whose name more rules here have is not linked', async () => {
+    const out = await compare('rules by name, several', (data) => [files.alphaWithOtherRulesFile(data)], {
+      change: (data) => {
+        data.rulesOverview.push({ ...data.rulesOverview.find((r: any) => r.name === 'Empty rule'), ruleId: '77777777-7777-4777-8777-777777777779' });
+      },
+    });
+    const details = out.server.planned[0]!.details.join('\n');
+    assert.match(details, /"Empty rule": 2 rules here have this name, so none of them was linked/);
+    assert.ok(!out.writes.some((w) => w.includes(IDS.r3)));
+  });
+
   it('pending items: a notification of a notification system made in the run', async () => {
     await compare('notification system', () => files.teamsFiles());
   });

@@ -2,6 +2,22 @@
 
 Changes to HelloID UX improvements, newest first. Each heading is the script version that Tampermonkey shows. Versions that only changed the script's details (name, address, comments) are not listed.
 
+## 2026-12-11.1
+
+### Export-HelloID.ps1
+
+- **`-All`** now exports everything: Provisioning and Service Automation. It asks for the API key when `-ApiCredential` is left out. The former `-All` is now **`-AllProvisioning`**.
+- **Folders:** Provisioning is written to `Provisioning\` in the output folder, and Service Automation to `Service Automation\`. Move or delete the subfolders of an earlier export yourself.
+- **File names** have no date any more, and the files no export time: an export again writes over the files, so only real changes show up in git.
+- **Target system files** have only the ID, name and entitlements of each business rule; the rest is in the business rule files.
+- **Scripts of Service Automation:** secrets in them are written as `***`, as the MCP server does.
+
+### Target system import: business rules of another environment
+
+The business rules in a target system's file are found by their name when their ID isn't in this HelloID environment (a file of another environment), so their entitlements are linked there too. A rule that isn't found by its name either, or whose name more rules have, is not linked, and the import says so.
+
+The permissions of such rules are retrieved as well, so business rules imported after the target system get them. With **Import HelloID export files…**, an empty environment can be restored from a full export: the target system files together with the business rule files.
+
 ## 2026-12-08.1
 
 ### Unmanage from a target system's audit log

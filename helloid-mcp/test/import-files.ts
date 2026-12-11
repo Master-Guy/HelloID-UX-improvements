@@ -14,6 +14,8 @@ export const OTHER = {
   hrThere: 'd0000000-0000-4000-8000-000000000006',
   newEvent: 'd0000000-0000-4000-8000-000000000007',
   newSchedule: (n: number) => `d0000000-0000-4000-8000-00000000010${n}`,
+  emptyRuleThere: 'd0000000-0000-4000-8000-000000000008',
+  goneRule: 'd0000000-0000-4000-8000-000000000009',
 };
 
 const header = (contents?: string) => ({
@@ -80,6 +82,52 @@ export function alphaWithRulesFile(data: Fixture): any {
         entitlements: [{ entitlementId: IDS.e3, systemIdentifier: IDS.alpha, type: 'Permission', displayName: 'Group Sales', permissionDefinitionDisplayName: 'Groups' }],
       },
     ],
+  };
+}
+
+/**
+ * Alpha with rules of another environment (their IDs are not here): "Empty rule" is here by its name
+ * and gets "Group Sales"; "Gone rule" is not here at all, and its permission is not there yet
+ * (retrieved, for business rules imported after it).
+ */
+export function alphaWithOtherRulesFile(data: Fixture): any {
+  return {
+    ...alphaFile(data),
+    usedBy: [],
+    rules: [
+      {
+        ruleId: OTHER.emptyRuleThere,
+        ruleName: 'Empty rule',
+        entitlements: [{ entitlementId: OTHER.emptyRuleThere, systemIdentifier: IDS.alpha, type: 'Permission', displayName: 'Group Sales', permissionDefinitionDisplayName: 'Groups' }],
+      },
+      {
+        ruleId: OTHER.goneRule,
+        ruleName: 'Gone rule',
+        entitlements: [
+          { entitlementId: OTHER.goneRule, systemIdentifier: IDS.alpha, type: 'Permission', displayName: 'Group Finance', permissionDefinitionDisplayName: 'Groups' },
+        ],
+      },
+    ],
+  };
+}
+
+/** "Gone rule" of another environment (new here), with the permission that alphaWithOtherRulesFile retrieves. */
+export function goneRuleFile(): any {
+  return {
+    ...header('businessRule'),
+    ruleId: OTHER.goneRule,
+    name: 'Gone rule',
+    rule: {
+      ruleId: OTHER.goneRule,
+      name: 'Gone rule',
+      description: 'From elsewhere',
+      categories: [],
+      condition: { hasActiveContract: true },
+      entitlements: [
+        { entitlementId: OTHER.goneRule, systemIdentifier: OTHER.alphaThere, type: 'Permission', displayName: 'Group Finance', permissionDefinitionDisplayName: 'Groups' },
+      ],
+    },
+    systems: [{ systemId: OTHER.alphaThere, displayName: 'Alpha Directory' }],
   };
 }
 
