@@ -17,6 +17,7 @@ import { importTools } from './import.ts';
 import { notificationTools } from './notifications.ts';
 import { personTools } from './persons.ts';
 import { reportTools } from './reports.ts';
+import { ruleLabelTools } from './rule-labels.ts';
 import { rulePublishTools } from './rule-publish.ts';
 import { ruleTools } from './rules.ts';
 import { serviceAutomationTools } from './service-automation.ts';
@@ -42,6 +43,7 @@ export const TOOL_GROUPS: ReadonlyArray<ToolGroup> = [
   actionChangeTools,
   editTools,
   rulePublishTools,
+  ruleLabelTools,
   compareTools,
   dryRunTools,
   serviceAutomationTools,

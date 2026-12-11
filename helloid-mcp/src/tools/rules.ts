@@ -36,6 +36,7 @@ export const ruleRow = z.object({
   name: z.string().nullable(),
   published: z.boolean().nullable(),
   hasDraft: z.boolean().nullable(),
+  categories: z.array(z.string()).describe('The rule\'s labels (HelloID\'s "Categories")'),
   configuredEntitlementCount: z.number().nullable(),
   personInRuleLastEvaluationCount: z.number().nullable(),
   lastChanged: z.string().nullable(),
@@ -46,6 +47,7 @@ export const toRuleRow = (r: any) => ({
   name: str(r?.name),
   published: bool(r?.published),
   hasDraft: bool(r?.hasDraft),
+  categories: Array.isArray(r?.categories) ? r.categories.filter((c: unknown) => typeof c === 'string') : [],
   configuredEntitlementCount: num(r?.configuredEntitlementCount),
   personInRuleLastEvaluationCount: num(r?.personInRuleLastEvaluationCount),
   lastChanged: str(r?.lastChanged),
@@ -55,16 +57,26 @@ export const listBusinessRules = defineTool({
   name: 'helloid_list_business_rules',
   title: 'List business rules',
   description:
-    'Lists the business rules (published and draft) with their number of configured entitlements and of persons in the ' +
-    'last evaluation, in pages. helloid_get_business_rule gives one rule with its conditions and entitlements. ' +
+    'Lists the business rules (published and draft) with their labels (categories), number of configured entitlements and of ' +
+    'persons in the last evaluation, in pages. label: only rules with this label (exact; helloid_list_rule_labels lists them); ' +
+    'search: only rules whose name contains this text (case-insensitive). helloid_get_business_rule gives one rule with its ' +
+    'conditions and entitlements. ' +
     'Changes nothing. Works in every mode.',
   access: 'read',
   environment: true,
-  input: { ...pagingInput },
+  input: {
+    label: z.string().min(1).optional().describe('Only rules with this label (exact)'),
+    search: z.string().optional().describe('Only rules whose name contains this text (case-insensitive)'),
+    ...pagingInput,
+  },
   output: pageOutput(ruleRow, 'The business rules'),
   annotations: readAnnotations,
   async handler(call, context) {
-    const rows = (await readRulesOverview(call.environment, context.now, call.signal)).map(toRuleRow);
+    const { label } = call.args;
+    const search = call.args.search?.trim().toLocaleLowerCase();
+    const rows = (await readRulesOverview(call.environment, context.now, call.signal))
+      .map(toRuleRow)
+      .filter((r) => (label === undefined || r.categories.includes(label)) && (!search || (r.name ?? '').toLocaleLowerCase().includes(search)));
     const result = page(rows, call.args.offset, call.args.limit);
     return { summary: pageText(result, 'business rule(s)'), structured: result };
   },

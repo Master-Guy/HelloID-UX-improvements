@@ -64,11 +64,26 @@ const apiSchema = z.strictObject({
   secret: nonEmpty,
 });
 
-/** How the login starts: the identity provider to open directly, and a username to pass on. */
-const loginSchema = z.strictObject({
-  provider: nonEmpty.optional(),
-  username: nonEmpty.optional(),
-});
+/**
+ * How the login starts: the identity provider to open directly, and a username to pass on. With a
+ * password the server logs in itself over HTTP, without Chrome (local and directory accounts only;
+ * not Microsoft accounts or MFA). The password is best given as %VARIABLE% (an environment variable).
+ */
+const loginSchema = z
+  .strictObject({
+    provider: nonEmpty.optional(),
+    username: nonEmpty.optional(),
+    password: nonEmpty.optional(),
+  })
+  .refine((login) => login.password === undefined || login.username !== undefined, {
+    message: 'login.password needs login.username',
+    path: ['username'],
+  });
+
+/** A password of exactly "%NAME%" is that environment variable; any other value is the password itself. */
+export function expandPassword(value: string, field: string, env: NodeJS.ProcessEnv = process.env): string {
+  return /^%[^%]+%$/.test(value) ? expandVars(value, field, env) : value;
+}
 
 const environmentSchema = z.strictObject({
   baseUrl: httpUrl,
@@ -194,6 +209,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env):
   config.audit.dir = expandVars(config.audit.dir, 'audit.dir', env);
   for (const [name, environment] of Object.entries(config.environments)) {
     if (environment.audit) environment.audit.dir = expandVars(environment.audit.dir, `environments.${name}.audit.dir`, env);
+    if (environment.login?.password) environment.login.password = expandPassword(environment.login.password, `environments.${name}.login.password`, env);
   }
   return config;
 }

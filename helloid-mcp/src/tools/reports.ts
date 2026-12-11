@@ -14,8 +14,10 @@ import {
   pagingInput,
   readAnnotations,
   str,
+  type ToolCall,
   type ToolGroup,
 } from './helpers.ts';
+import type { AppContext } from './context.ts';
 import { readGranted } from './persons.ts';
 import { readRulesOverview, ruleRow, toRuleRow, typeName } from './rules.ts';
 
@@ -219,6 +221,55 @@ const finding = z.object({
 });
 type Finding = z.infer<typeof finding>;
 
+/** The most names a group of findings lists (count has them all). */
+export const GROUP_NAMES = 20;
+
+const findingGroup = z.object({
+  kind: z.string(),
+  problem: z.string().describe('The problem the items of this group share'),
+  count: z.number().describe('The number of items with this problem'),
+  names: z.array(z.string().nullable()).describe(`The names of the first ${GROUP_NAMES} items`),
+});
+type FindingGroup = z.infer<typeof findingGroup>;
+
+/** The findings with the same kind and problem as one row each, the most items first. */
+export function groupFindings(findings: readonly Finding[]): FindingGroup[] {
+  const groups = new Map<string, FindingGroup>();
+  for (const f of findings) {
+    const key = `${f.kind}\n${f.problem}`;
+    const group = groups.get(key) ?? { kind: f.kind, problem: f.problem, count: 0, names: [] };
+    group.count++;
+    if (group.names.length < GROUP_NAMES) group.names.push(f.name);
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
+}
+
+/** How long a page with an offset takes the findings of the run before (the first page always runs the check). */
+export const REFERENCE_RUN_MS = 15 * 60_000;
+
+interface ReferenceRun {
+  at: number;
+  findings: Finding[];
+  checked: Record<string, number>;
+  couldNotCheck: string[];
+}
+
+/** The last run of helloid_check_references per server and environment. */
+const referenceRuns = new WeakMap<AppContext, Map<string, ReferenceRun>>();
+
+/**
+ * Reads every item, BATCH at a time, and the ones that failed once more one at a time (HelloID can refuse
+ * part of a burst); null for an item that could not be read.
+ */
+async function readEach<T>(items: readonly T[], read: (item: T) => Promise<any>): Promise<any[]> {
+  const results = await inBatches(items, (item) => read(item).catch(() => null));
+  for (const [i, value] of results.entries()) {
+    if (value === null) results[i] = await read(items[i]!).catch(() => null);
+  }
+  return results;
+}
+
 /** A text for an entitlement (entitlementLabel in the userscript). */
 const entitlementLabel = (e: any) => {
   const type = typeName(e?.type);
@@ -265,167 +316,196 @@ export const checkReferences = defineTool({
     'notification system, template, target system, custom event or data of a missing system; custom events, schedules and ' +
     'reconciliation of missing systems; toxic policies with missing entitlements. The source system ' +
     '00000000-0000-0000-0000-000000000000 in rule conditions is intended and not reported. Reads every rule and notification, ' +
-    'so it can take a while. Findings in pages. Changes nothing. Works in every mode.',
+    'so it can take a while. Findings in pages: the first page (offset 0) runs the check, a page with an offset takes the ' +
+    `findings of that run when it is less than ${REFERENCE_RUN_MS / 60_000} minutes old (checkedAt says when it ran). ` +
+    'group: one row per kind and problem with the number of items and their first names, instead of a row per item (many ' +
+    'items often share one problem). Changes nothing. Works in every mode.',
   access: 'read',
   environment: true,
-  input: { ...pagingInput },
+  input: {
+    group: z.boolean().default(false).describe('One row per kind and problem (count and the first names), instead of one per item'),
+    ...pagingInput,
+  },
   output: {
-    ...pageOutput(finding, 'The references to things that do not exist'),
+    ...pageOutput(z.union([finding, findingGroup]), 'The references to things that do not exist (with group: the groups of them)'),
     checked: z.record(z.string(), z.number()).describe('The number of items checked per kind'),
     couldNotCheck: z.array(z.string()).describe('Parts that could not be read, so were not checked'),
+    findings: z.number().describe('The number of findings in all (with group, total counts the groups)'),
+    checkedAt: z.string().describe('When the check ran (a page with an offset can take an earlier run)'),
   },
   annotations: readAnnotations,
   async handler(call, context) {
-    const exporter = exporterFor(call, context, true);
-    const { reader } = exporter;
-    const findings: Finding[] = [];
-    const checked: Record<string, number> = {};
-    const couldNotCheck: string[] = [];
-    const add = (kind: string, id: unknown, name: unknown, problem: string) => findings.push({ kind, id: str(id), name: str(name), problem });
-    const part = async (label: string, work: () => Promise<void>) => {
-      try {
-        await work();
-      } catch (e) {
-        reader.checkAborted();
-        couldNotCheck.push(`${label}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    };
-
-    const systems = await exporter.systemDirectory();
-    const targetIds = new Set(systems.targets.map((s) => s?.systemId));
-    const systemIds = new Set(systems.all.map((s) => s.systemId));
-    const missingSystem = (id: unknown, name?: unknown) => `"${name ?? id}" (${id}), which is not in this HelloID environment`;
-    let entitlementIds: Set<string> | undefined;
-    const entitlements = async () => {
-      entitlementIds ??= new Set(
-        rowsOf(await reader.get(GATEWAY.entitlements, { skip: 0, take: TAKE_ALL }))
-          .filter((e) => e?.inTargetSystem !== false)
-          .map((e) => e.entitlementId),
-      );
-      return entitlementIds;
-    };
-
-    // Target systems: the systems they depend on (missingDependencies)
-    checked.targetSystem = systems.targets.length;
-    for (const s of systems.targets) {
-      for (const d of Array.isArray(s?.dependOnSystems) ? s.dependOnSystems : []) {
-        if (!targetIds.has(d?.systemId)) add('target system', s.systemId, s.displayName, `depends on system ${missingSystem(d?.systemId, d?.displayName)}`);
-      }
+    const { offset, limit, group } = call.args;
+    const runs = referenceRuns.get(context) ?? new Map<string, ReferenceRun>();
+    referenceRuns.set(context, runs);
+    const previous = runs.get(call.environment.name);
+    let run: ReferenceRun;
+    if (offset > 0 && previous && context.now() - previous.at < REFERENCE_RUN_MS) {
+      run = previous;
+    } else {
+      run = await checkAllReferences(call, context);
+      runs.set(call.environment.name, run);
     }
-
-    await part('Business rules', async () => {
-      const ids = await entitlements();
-      const rules = await exporter.listRules();
-      checked.businessRule = rules.length;
-      const read = await inBatches(rules, (r) => reader.get(GATEWAY.rule(r.ruleId)).catch(() => null));
-      read.forEach((rule, i) => {
-        const row = rules[i];
-        if (!rule) {
-          reader.checkAborted();
-          couldNotCheck.push(`Business rules: "${row?.name}" could not be read`);
-          return;
-        }
-        const versions: Array<[string, any]> = [['published', rule]];
-        if (rule.hasDraft && rule.draft && typeof rule.draft === 'object') versions.push(['draft', rule.draft]);
-        if (!rule.published) versions[0]![0] = 'rule';
-        for (const [where, version] of versions) {
-          for (const problem of conditionProblems(version.condition, systems, `${where} condition`)) add('business rule', rule.ruleId, rule.name, problem);
-          for (const e of Array.isArray(version.entitlements) ? version.entitlements : []) {
-            if (!targetIds.has(e?.systemIdentifier)) {
-              add('business rule', rule.ruleId, rule.name, `${where} entitlement ${entitlementLabel(e)} is of target system ${missingSystem(e?.systemIdentifier, e?.systemName)}`);
-            } else if (!ids.has(e?.entitlementId)) {
-              add('business rule', rule.ruleId, rule.name, `${where} entitlement ${entitlementLabel(e)} of "${systems.nameOf(e.systemIdentifier)}": not an entitlement here`);
-            }
-          }
-        }
-      });
-    });
-
-    await part('Notifications', async () => {
-      const [rows, senders, events] = await Promise.all([
-        exporter.listNotifications(),
-        exporter.listNotificationSystems(),
-        reader.get(GATEWAY.customEvents, { take: TAKE_ALL }).then(rowsOf),
-      ]);
-      checked.notification = rows.length;
-      const details = new Map<string, any>();
-      const detailOf = async (id: string) => {
-        if (!details.has(id)) details.set(id, await reader.get(GATEWAY.notificationSystem(id)).catch(() => null));
-        return details.get(id);
-      };
-      const read = await inBatches(rows, (n) => reader.get(GATEWAY.notification(n.identifier)).catch(() => null));
-      for (const [i, n] of read.entries()) {
-        const row = rows[i];
-        if (!n) {
-          reader.checkAborted();
-          couldNotCheck.push(`Notifications: "${row?.name}" could not be read`);
-          continue;
-        }
-        const problem = (text: string) => add('notification', n.identifier, n.name, text);
-        const sender = senders.find((s) => s?.systemId === n.notificationSystemId);
-        if (n.notificationSystemId && !sender) problem(`its notification system ${n.notificationSystemId} is not in this HelloID environment`);
-        if (sender && n.notificationTemplateId) {
-          const detail = await detailOf(sender.systemId);
-          const templates = Array.isArray(detail?.notificationTemplates) ? detail.notificationTemplates : null;
-          if (templates && !templates.some((t: any) => t?.templateId === n.notificationTemplateId)) {
-            problem(`its template ${n.notificationTemplateId} is not in notification system "${sender.displayName}"`);
-          }
-        }
-        if (n.systemId && !targetIds.has(n.systemId)) problem(`its target system ${n.systemId} is not in this HelloID environment`);
-        if (n.customEventId && !events.some((e) => e?.customEventId === n.customEventId)) {
-          problem(`its custom event ${n.customEventId} is not in this HelloID environment`);
-        }
-        for (const r of Array.isArray(n.dataReferences) ? n.dataReferences : []) {
-          if (!targetIds.has(r?.systemId)) problem(`it uses the data of target system ${missingSystem(r?.systemId, r?.key)}`);
-        }
-      }
-    });
-
-    await part('Custom events', async () => {
-      const events = await exporter.listCustomEvents();
-      checked.customEvent = events.length;
-      for (const e of events) {
-        if (e?.systemId && !systemIds.has(e.systemId)) add('custom event', e.customEventId, e.name, `its system ${e.systemId} is not in this HelloID environment`);
-      }
-    });
-
-    await part('Toxic policies', async () => {
-      const ids = await entitlements();
-      const policies = await exporter.listToxicPolicies();
-      checked.toxicPolicy = policies.length;
-      for (const p of policies) {
-        const missing = [...new Set([...(p?.inputObjectIds ?? []), ...(p?.outputObjectIds ?? [])])].filter((id) => !ids.has(id as string));
-        for (const id of missing) add('toxic policy', p.toxicCombinationId, p.name, `entitlement ${id}: not an entitlement here`);
-      }
-    });
-
-    await part('Schedules', async () => {
-      const schedules = await exporter.listSchedules();
-      checked.schedule = schedules.length;
-      for (const s of schedules) {
-        for (const t of Array.isArray(s?.tasks) ? s.tasks : []) {
-          if (t?.systemId && !systemIds.has(t.systemId)) add('schedule', s.scheduleId, s.name, `the task for system ${t.systemId}: that system is not in this HelloID environment`);
-        }
-      }
-    });
-
-    await part('Reconciliation', async () => {
-      const rows = rowsOf(await reader.get(GATEWAY.reconciliationSystems));
-      checked.reconciliation = rows.length;
-      for (const r of rows) {
-        if (r?.systemId && !systemIds.has(r.systemId)) add('reconciliation', r.systemId, null, `system ${r.systemId} is not in this HelloID environment`);
-      }
-    });
-
-    const result = { ...page(findings, call.args.offset, call.args.limit), checked, couldNotCheck };
+    const { findings, checked, couldNotCheck } = run;
+    const rows = group ? groupFindings(findings) : findings;
+    const result = { ...page<Finding | FindingGroup>(rows, offset, limit), checked, couldNotCheck, findings: findings.length, checkedAt: new Date(run.at).toISOString() };
+    const noun = group ? `group(s) of references to things that do not exist (${findings.length} in all)` : 'reference(s) to things that do not exist';
+    const hint = !group && findings.length > limit ? ' group: true gives one row per problem.' : '';
     return {
       summary:
-        (findings.length ? pageText(result, 'reference(s) to things that do not exist') : 'No references to things that do not exist.') +
+        (findings.length ? pageText(result, noun) + hint : 'No references to things that do not exist.') +
         (couldNotCheck.length ? ` Not checked: ${couldNotCheck.join('; ')}.` : ''),
       structured: result,
     };
   },
 });
+
+/** Runs every part of helloid_check_references. */
+async function checkAllReferences(call: ToolCall<unknown, true>, context: AppContext): Promise<ReferenceRun> {
+  const at = context.now();
+  const exporter = exporterFor(call, context, true);
+  const { reader } = exporter;
+  const findings: Finding[] = [];
+  const checked: Record<string, number> = {};
+  const couldNotCheck: string[] = [];
+  const add = (kind: string, id: unknown, name: unknown, problem: string) => findings.push({ kind, id: str(id), name: str(name), problem });
+  const part = async (label: string, work: () => Promise<void>) => {
+    try {
+      await work();
+    } catch (e) {
+      reader.checkAborted();
+      couldNotCheck.push(`${label}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const systems = await exporter.systemDirectory();
+  const targetIds = new Set(systems.targets.map((s) => s?.systemId));
+  const systemIds = new Set(systems.all.map((s) => s.systemId));
+  const missingSystem = (id: unknown, name?: unknown) => `"${name ?? id}" (${id}), which is not in this HelloID environment`;
+  let entitlementIds: Set<string> | undefined;
+  const entitlements = async () => {
+    entitlementIds ??= new Set(
+      rowsOf(await reader.get(GATEWAY.entitlements, { skip: 0, take: TAKE_ALL }))
+        .filter((e) => e?.inTargetSystem !== false)
+        .map((e) => e.entitlementId),
+    );
+    return entitlementIds;
+  };
+
+  // Target systems: the systems they depend on (missingDependencies)
+  checked.targetSystem = systems.targets.length;
+  for (const s of systems.targets) {
+    for (const d of Array.isArray(s?.dependOnSystems) ? s.dependOnSystems : []) {
+      if (!targetIds.has(d?.systemId)) add('target system', s.systemId, s.displayName, `depends on system ${missingSystem(d?.systemId, d?.displayName)}`);
+    }
+  }
+
+  await part('Business rules', async () => {
+    const ids = await entitlements();
+    const rules = await exporter.listRules();
+    checked.businessRule = rules.length;
+    const read = await readEach(rules, (r) => reader.get(GATEWAY.rule(r.ruleId)));
+    read.forEach((rule, i) => {
+      const row = rules[i];
+      if (!rule) {
+        reader.checkAborted();
+        couldNotCheck.push(`Business rules: "${row?.name}" could not be read`);
+        return;
+      }
+      const versions: Array<[string, any]> = [['published', rule]];
+      if (rule.hasDraft && rule.draft && typeof rule.draft === 'object') versions.push(['draft', rule.draft]);
+      if (!rule.published) versions[0]![0] = 'rule';
+      for (const [where, version] of versions) {
+        for (const problem of conditionProblems(version.condition, systems, `${where} condition`)) add('business rule', rule.ruleId, rule.name, problem);
+        for (const e of Array.isArray(version.entitlements) ? version.entitlements : []) {
+          if (!targetIds.has(e?.systemIdentifier)) {
+            add('business rule', rule.ruleId, rule.name, `${where} entitlement ${entitlementLabel(e)} is of target system ${missingSystem(e?.systemIdentifier, e?.systemName)}`);
+          } else if (!ids.has(e?.entitlementId)) {
+            add('business rule', rule.ruleId, rule.name, `${where} entitlement ${entitlementLabel(e)} of "${systems.nameOf(e.systemIdentifier)}": not an entitlement here`);
+          }
+        }
+      }
+    });
+  });
+
+  await part('Notifications', async () => {
+    const [rows, senders, events] = await Promise.all([
+      exporter.listNotifications(),
+      exporter.listNotificationSystems(),
+      reader.get(GATEWAY.customEvents, { take: TAKE_ALL }).then(rowsOf),
+    ]);
+    checked.notification = rows.length;
+    const details = new Map<string, any>();
+    const detailOf = async (id: string) => {
+      if (!details.has(id)) details.set(id, await reader.get(GATEWAY.notificationSystem(id)).catch(() => null));
+      return details.get(id);
+    };
+    const read = await readEach(rows, (n) => reader.get(GATEWAY.notification(n.identifier)));
+    for (const [i, n] of read.entries()) {
+      const row = rows[i];
+      if (!n) {
+        reader.checkAborted();
+        couldNotCheck.push(`Notifications: "${row?.name}" could not be read`);
+        continue;
+      }
+      const problem = (text: string) => add('notification', n.identifier, n.name, text);
+      const sender = senders.find((s) => s?.systemId === n.notificationSystemId);
+      if (n.notificationSystemId && !sender) problem(`its notification system ${n.notificationSystemId} is not in this HelloID environment`);
+      if (sender && n.notificationTemplateId) {
+        const detail = await detailOf(sender.systemId);
+        const templates = Array.isArray(detail?.notificationTemplates) ? detail.notificationTemplates : null;
+        if (templates && !templates.some((t: any) => t?.templateId === n.notificationTemplateId)) {
+          problem(`its template ${n.notificationTemplateId} is not in notification system "${sender.displayName}"`);
+        }
+      }
+      if (n.systemId && !targetIds.has(n.systemId)) problem(`its target system ${n.systemId} is not in this HelloID environment`);
+      if (n.customEventId && !events.some((e) => e?.customEventId === n.customEventId)) {
+        problem(`its custom event ${n.customEventId} is not in this HelloID environment`);
+      }
+      for (const r of Array.isArray(n.dataReferences) ? n.dataReferences : []) {
+        if (!targetIds.has(r?.systemId)) problem(`it uses the data of target system ${missingSystem(r?.systemId, r?.key)}`);
+      }
+    }
+  });
+
+  await part('Custom events', async () => {
+    const events = await exporter.listCustomEvents();
+    checked.customEvent = events.length;
+    for (const e of events) {
+      if (e?.systemId && !systemIds.has(e.systemId)) add('custom event', e.customEventId, e.name, `its system ${e.systemId} is not in this HelloID environment`);
+    }
+  });
+
+  await part('Toxic policies', async () => {
+    const ids = await entitlements();
+    const policies = await exporter.listToxicPolicies();
+    checked.toxicPolicy = policies.length;
+    for (const p of policies) {
+      const missing = [...new Set([...(p?.inputObjectIds ?? []), ...(p?.outputObjectIds ?? [])])].filter((id) => !ids.has(id as string));
+      for (const id of missing) add('toxic policy', p.toxicCombinationId, p.name, `entitlement ${id}: not an entitlement here`);
+    }
+  });
+
+  await part('Schedules', async () => {
+    const schedules = await exporter.listSchedules();
+    checked.schedule = schedules.length;
+    for (const s of schedules) {
+      for (const t of Array.isArray(s?.tasks) ? s.tasks : []) {
+        if (t?.systemId && !systemIds.has(t.systemId)) add('schedule', s.scheduleId, s.name, `the task for system ${t.systemId}: that system is not in this HelloID environment`);
+      }
+    }
+  });
+
+  await part('Reconciliation', async () => {
+    const rows = rowsOf(await reader.get(GATEWAY.reconciliationSystems));
+    checked.reconciliation = rows.length;
+    for (const r of rows) {
+      if (r?.systemId && !systemIds.has(r.systemId)) add('reconciliation', r.systemId, null, `system ${r.systemId} is not in this HelloID environment`);
+    }
+  });
+
+  return { at, findings, checked, couldNotCheck };
+}
 
 export const reportTools: ToolGroup = [
   reportRulesWithoutEntitlements,

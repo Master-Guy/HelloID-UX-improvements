@@ -87,7 +87,14 @@ const unmaskSecrets = z
 /** The server's own credentials for an environment: never shown. */
 function credentialsOf(environment: ResolvedEnvironment, context: AppContext, reader: ItemReader): string[] {
   const session = environment.session;
-  return [...reader.api.hidden, context.config.auth.bearerToken, ...(session.token ? [session.token] : []), ...session.jar.all().map((cookie) => cookie.value)];
+  const password = environment.config.login?.password;
+  return [
+    ...reader.api.hidden,
+    context.config.auth.bearerToken,
+    ...(password ? [password] : []),
+    ...(session.token ? [session.token] : []),
+    ...session.jar.all().map((cookie) => cookie.value),
+  ];
 }
 
 function getTool(family: Family) {

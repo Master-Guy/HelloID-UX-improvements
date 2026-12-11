@@ -29,14 +29,14 @@ function refusal(raw: unknown): string {
 describe('config', () => {
   it('loads config.example.json', () => {
     const path = fileURLToPath(new URL('../config.example.json', import.meta.url));
-    const config = loadConfig(path, env);
+    const config = loadConfig(path, { ...env, HELLOID_TRAINING_PASSWORD: 'example-password' });
     assert.equal(config.server.host, '127.0.0.1');
     assert.equal(config.server.port, 3917);
     assert.equal(config.chrome.profileDir, 'C:\\Users\\someone\\AppData\\Local\\helloid-mcp\\chrome-profile');
     assert.equal(config.audit.dir, 'C:\\Users\\someone\\AppData\\Local\\helloid-mcp\\audit');
     assert.equal(config.environments.training?.gatewayUrl, null);
     assert.equal(config.environments.training?.allowExportSecrets, false);
-    assert.deepEqual(config.environments.training?.login, { provider: 'Microsoft', username: 'someone@example.com' });
+    assert.deepEqual(config.environments.training?.login, { provider: 'Local', username: 'someone', password: 'example-password' });
   });
 
   it('fills in the defaults', () => {

@@ -30,24 +30,34 @@ export interface AppContext {
   api: ApiOptions;
   /** The client of an environment (a known name), sharing its in-memory session. */
   clientFor(environment: string): HelloIdClient;
+  /** The client of an environment is made again on its next use (after a reload of config.json). */
+  forgetClient(environment: string): void;
 }
 
 /** A clientFor() for a config and session store. */
 export function makeClientFactory(
   config: Config,
   sessions: SessionStore,
-  options: { fetch?: FetchLike; now?: () => number } = {},
-): (environment: string) => HelloIdClient {
+  options: { fetch?: FetchLike; now?: () => number; relogin?: (environment: string) => Promise<unknown> } = {},
+): ClientFactory {
   // One client per environment, so concurrent calls share one token renewal
   const clients = new Map<string, HelloIdClient>();
-  return (environment) => {
+  const factory = (environment: string) => {
     let client = clients.get(environment);
     if (!client) {
       const environmentConfig = config.environments[environment];
       if (!environmentConfig) throw new Error(`Unknown environment '${environment}'.`);
-      client = new HelloIdClient(environment, environmentConfig, sessions.get(environment, environmentConfig.baseUrl), options);
+      const { relogin, ...rest } = options;
+      client = new HelloIdClient(environment, environmentConfig, sessions.get(environment, environmentConfig.baseUrl), {
+        ...rest,
+        // (login.password: an expired or missing session is logged in again by itself)
+        relogin: relogin && (() => relogin(environment)),
+      });
       clients.set(environment, client);
     }
     return client;
   };
+  return Object.assign(factory, { forget: (environment: string) => void clients.delete(environment) });
 }
+
+export type ClientFactory = ((environment: string) => HelloIdClient) & { forget(environment: string): void };

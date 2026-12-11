@@ -1,17 +1,14 @@
 // Chrome: launch, login, show/hide/close, cookies in and out.
 //
-// ChromeDriver is the low-level interface to one Chrome window (PuppeteerChrome is the real one;
+// ChromeDriver is the low-level interface to one Chrome window (DirectChrome in chrome.ts is the real one;
 // tests use a fake, so they never start Chrome). BrowserService holds the logic: the interactive
 // login, and putting the server's cookies back when Chrome is started again.
 
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import type { Browser, CDPSession } from 'puppeteer-core';
 import type { Config } from '../config.ts';
 import { errorMessage, type Logger } from '../log.ts';
 import { type HelloIdClient, requestToken, type FetchLike } from './client.ts';
 import { PORTAL } from './endpoints.ts';
+import { passwordLogin } from './passwordlogin.ts';
 import { type Cookie, CookieJar, domainMatches, type SessionStore } from './session.ts';
 import {
   fetchIdentityProviders,
@@ -37,180 +34,6 @@ export interface ChromeDriver {
   close(): Promise<void>;
   /** Called when Chrome goes away (closed by the user, crashed, or close()). */
   onDisconnected(listener: () => void): void;
-}
-
-/** The real Chrome, controlled over the DevTools Protocol with puppeteer-core. */
-export class PuppeteerChrome implements ChromeDriver {
-  private browser: Browser | undefined;
-  private session: CDPSession | undefined;
-  /** Environment key to the tab (target ID) opened for it. */
-  private readonly tabs = new Map<string, string>();
-  private readonly listeners: Array<() => void> = [];
-  private readonly executablePath: string;
-  private readonly profileDir: string;
-
-  constructor(options: { executablePath: string; profileDir: string }) {
-    this.executablePath = options.executablePath;
-    this.profileDir = options.profileDir;
-  }
-
-  isOpen(): boolean {
-    return this.browser?.connected === true;
-  }
-
-  /**
-   * Chrome is started as a plain process (no puppeteer.launch), then connected to over the DevTools
-   * port. puppeteer.launch adds --enable-automation and many --disable-* flags; pages then see
-   * navigator.webdriver, and the Cloudflare check in login extensions (Dashlane) refuses to run.
-   */
-  async launch(): Promise<void> {
-    if (this.isOpen()) return;
-    mkdirSync(this.profileDir, { recursive: true });
-    const portFile = join(this.profileDir, 'DevToolsActivePort');
-    rmSync(portFile, { force: true });
-    const child = spawn(
-      this.executablePath,
-      [
-        `--user-data-dir=${this.profileDir}`,
-        '--remote-debugging-port=0',
-        '--no-first-run',
-        '--no-default-browser-check',
-        'about:blank',
-      ],
-      { stdio: 'ignore', detached: false, windowsHide: false },
-    );
-    let exited: Error | undefined;
-    child.once('error', (error) => (exited = error));
-    child.once('exit', (code) => (exited ??= new Error(`Chrome exited (code ${code}) before it could be connected to.`)));
-    const deadline = Date.now() + 30_000;
-    let endpoint: string | undefined;
-    while (!endpoint) {
-      if (exited) throw exited;
-      if (Date.now() > deadline) throw new Error('Chrome did not open its DevTools port within 30 seconds.');
-      if (existsSync(portFile)) {
-        const [port, path] = readFileSync(portFile, 'utf8').split(/\r?\n/);
-        if (port && path) endpoint = `ws://127.0.0.1:${port.trim()}${path.trim()}`;
-      }
-      if (!endpoint) await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-    const { default: puppeteer } = await import('puppeteer-core');
-    const browser = await puppeteer.connect({
-      browserWSEndpoint: endpoint,
-      defaultViewport: null,
-      // Attach to no tab, frame or extension page: only the browser itself. A page with DevTools
-      // attached is spotted by the Cloudflare check in login extensions (Dashlane), which then
-      // refuses to run. Tabs, window and cookies are all handled from the browser session below.
-      targetFilter: (target) => target.type() === 'browser',
-    });
-    this.browser = browser;
-    this.session = await browser.target().createCDPSession();
-    browser.on('disconnected', () => {
-      if (this.browser !== browser) return;
-      this.browser = undefined;
-      this.session = undefined;
-      this.tabs.clear();
-      for (const listener of this.listeners) listener();
-    });
-  }
-
-  private requireSession(): CDPSession {
-    if (!this.browser?.connected || !this.session) throw new Error('Chrome is not open.');
-    return this.session;
-  }
-
-  /** The IDs of the open tabs (normal pages, not extension pages). */
-  private async pageTargets(): Promise<Array<{ targetId: string; url: string }>> {
-    const { targetInfos } = await this.requireSession().send('Target.getTargets');
-    return targetInfos
-      .filter((t) => t.type === 'page' && !t.url.startsWith('chrome-extension://'))
-      .map((t) => ({ targetId: t.targetId, url: t.url }));
-  }
-
-  private async anyTab(): Promise<string> {
-    const open = await this.pageTargets();
-    const ids = new Set(open.map((t) => t.targetId));
-    const own = [...this.tabs.values()].find((id) => ids.has(id));
-    if (own) return own;
-    if (open[0]) return open[0].targetId;
-    const { targetId } = await this.requireSession().send('Target.createTarget', { url: 'about:blank' });
-    return targetId;
-  }
-
-  private async setWindowState(targetId: string, windowState: 'normal' | 'minimized'): Promise<void> {
-    const session = this.requireSession();
-    const { windowId } = await session.send('Browser.getWindowForTarget', { targetId });
-    await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
-  }
-
-  private async focus(targetId: string): Promise<void> {
-    await this.setWindowState(targetId, 'normal');
-    await this.requireSession().send('Target.activateTarget', { targetId });
-  }
-
-  async openTab(key: string, url: string): Promise<void> {
-    const session = this.requireSession();
-    const open = await this.pageTargets();
-    let targetId = this.tabs.get(key);
-    if (!targetId || !open.some((t) => t.targetId === targetId)) {
-      targetId = (await session.send('Target.createTarget', { url })).targetId;
-      this.tabs.set(key, targetId);
-      // A fresh Chrome starts with one empty tab: close it (navigating it would need attaching)
-      const own = new Set(this.tabs.values());
-      for (const t of open) {
-        if ((t.url === 'about:blank' || t.url === 'chrome://newtab/') && !own.has(t.targetId)) {
-          await session.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
-        }
-      }
-    }
-    await this.focus(targetId);
-  }
-
-  async getCookies(): Promise<Cookie[]> {
-    const { cookies } = await this.requireSession().send('Storage.getCookies');
-    return cookies.map((c) => ({
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path,
-      expires: c.session ? -1 : c.expires,
-      httpOnly: c.httpOnly,
-      secure: c.secure,
-      ...(c.sameSite ? { sameSite: c.sameSite } : {}),
-    }));
-  }
-
-  async setCookies(cookies: Cookie[]): Promise<void> {
-    if (cookies.length === 0) return;
-    await this.requireSession().send('Storage.setCookies', {
-      cookies: cookies.map((c) => ({
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path,
-        secure: c.secure,
-        httpOnly: c.httpOnly,
-        ...(c.sameSite ? { sameSite: c.sameSite } : {}),
-        ...(c.expires !== undefined && c.expires >= 0 ? { expires: c.expires } : {}),
-      })),
-    });
-  }
-
-  async showWindow(): Promise<void> {
-    await this.focus(await this.anyTab());
-  }
-
-  async minimizeWindow(): Promise<void> {
-    await this.setWindowState(await this.anyTab(), 'minimized');
-  }
-
-  async close(): Promise<void> {
-    const browser = this.browser;
-    if (browser?.connected) await browser.close();
-  }
-
-  onDisconnected(listener: () => void): void {
-    this.listeners.push(listener);
-  }
 }
 
 export const LOGIN_POLL_MS = 2000;
@@ -386,6 +209,7 @@ export class BrowserService {
     const config = this.environmentConfig(environment);
     const session = sessions.get(environment, config.baseUrl);
     const host = new URL(config.baseUrl).hostname;
+    if (config.login?.password !== undefined) return this.runPasswordLogin(environment, options);
     // Before Chrome is started, so a wrong login.provider opens nothing
     const startUrl = await this.loginUrl(environment, options.signal);
 
@@ -454,6 +278,73 @@ export class BrowserService {
 
     session.establish(session.jar.all(), token!, gateway);
     logger.info(`Logged in to '${environment}'.`);
+    return {
+      environment,
+      tokenValidUntil: session.tokenExpires ? new Date(session.tokenExpires).toISOString() : undefined,
+      gateway,
+    };
+  }
+
+  /**
+   * The login with login.username and login.password, over HTTP and without Chrome (passwordlogin.ts):
+   * on the form of login.provider, or of the provider named "Local" when none is configured. Then the
+   * token and the gateway, as after a login in Chrome. Errors never contain the password.
+   */
+  private async runPasswordLogin(environment: string, options: { signal?: AbortSignal }): Promise<LoginResult> {
+    const { sessions, logger } = this.options;
+    const now = this.options.now ?? Date.now;
+    const config = this.environmentConfig(environment);
+    const { username, password, provider: providerName = 'Local' } = config.login!;
+    const session = sessions.get(environment, config.baseUrl);
+    const host = new URL(config.baseUrl).hostname;
+    const providers = await this.identityProviders(environment, options);
+    const provider = findIdentityProvider(providers, providerName);
+    if (!provider) {
+      throw new Error(
+        `The login to '${environment}' with login.password needs the identity provider '${providerName}' ` +
+          `(${config.login!.provider ? 'login.provider' : 'the default'}), which is not on the sign-in page. Available: ` +
+          `${providers.map((p) => `'${p.name}'`).join(', ')}. Set login.provider to the provider of the account.`,
+      );
+    }
+    logger.info(`Login to '${environment}': with login.username and login.password on '${provider.name}' (no Chrome).`);
+    let jar: CookieJar;
+    try {
+      jar = await passwordLogin(config.baseUrl, provider.path, { username: username!, password: password! }, {
+        fetch: this.options.fetch,
+        now,
+        signal: options.signal,
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      throw new Error(`The login to '${environment}' with login.password failed: ${errorMessage(error)}.`);
+    }
+    const result = await requestToken(config.baseUrl, jar, { fetch: this.options.fetch, now, signal: options.signal });
+    if (result.status !== 200 || !result.token) {
+      throw new Error(
+        `The login to '${environment}' with login.password was accepted, but the portal gives no token ` +
+          `(${result.status === 200 ? 'an answer without a token' : `it answered ${result.status}`}): the account may need more ` +
+          'than a password (MFA), which needs the login in Chrome (remove login.password).',
+      );
+    }
+    const wasLoggedIn = session.loggedIn;
+    session.jar.replace(jar.all(), host);
+    session.setToken(result.token);
+    let gateway: string | undefined;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        gateway = await this.options.clientFor(environment).discoverGateway();
+        break;
+      } catch (error) {
+        if (attempt >= GATEWAY_ATTEMPTS) {
+          logger.warn(`Logged in to '${environment}' without a Provisioning gateway: ${errorMessage(error)}`);
+          gateway = wasLoggedIn ? session.gateway : undefined;
+          break;
+        }
+        await sleep(this.options.pollMs ?? LOGIN_POLL_MS, options.signal);
+      }
+    }
+    session.establish(session.jar.all(), result.token, gateway);
+    logger.info(`Logged in to '${environment}' with login.password.`);
     return {
       environment,
       tokenValidUntil: session.tokenExpires ? new Date(session.tokenExpires).toISOString() : undefined,

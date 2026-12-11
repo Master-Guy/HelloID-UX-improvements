@@ -211,6 +211,7 @@ describe('business rules, entitlements and toxic combinations', () => {
       name: 'Empty rule',
       published: false,
       hasDraft: true,
+      categories: [],
       configuredEntitlementCount: 0,
       personInRuleLastEvaluationCount: 0,
       lastChanged: '2026-01-04T03:04:05Z',

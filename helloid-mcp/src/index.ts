@@ -8,14 +8,16 @@ import tls from 'node:tls';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import { AuditLog, type AuditWriter } from './audit.ts';
+import { AuditLog, type AuditWriter, environmentDirs } from './audit.ts';
 import { authenticateCaller } from './auth/caller.ts';
 import { type Config, ConfigError, loadConfig } from './config.ts';
-import { BrowserService, type ChromeDriver, PuppeteerChrome } from './helloid/browser.ts';
+import { BrowserService, type ChromeDriver } from './helloid/browser.ts';
+import { DirectChrome } from './helloid/chrome.ts';
 import type { FetchLike } from './helloid/client.ts';
 import { ExportStore } from './helloid/exports.ts';
 import { SessionStore } from './helloid/session.ts';
 import { errorMessage, type Logger, stderrLogger } from './log.ts';
+import { listenToConsole } from './reload.ts';
 import { EnvironmentLocks, PlanStore } from './safety.ts';
 import { type AppContext, makeClientFactory } from './tools/context.ts';
 import { registerExportResource } from './tools/export.ts';
@@ -28,7 +30,7 @@ export const SERVER_VERSION = '0.1.0';
 export const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
 export interface ServerOptions {
-  /** Chrome; tests pass a fake. Default: the installed Chrome via puppeteer-core. */
+  /** Chrome; tests pass a fake. Default: the installed Chrome (DirectChrome). */
   driver?: ChromeDriver;
   audit?: AuditWriter;
   logger?: Logger;
@@ -60,11 +62,17 @@ export function createContext(config: Config, options: ServerOptions = {}): AppC
   const logger = options.logger ?? stderrLogger;
   const now = options.now ?? Date.now;
   const sessions = new SessionStore(now);
-  const clientFor = makeClientFactory(config, sessions, { fetch: options.fetch, now });
+  // (the browser logs in with login.password when a client finds no session; it is made below)
+  let browser: BrowserService | undefined;
+  const clientFor = makeClientFactory(config, sessions, {
+    fetch: options.fetch,
+    now,
+    relogin: (environment) => browser!.login(environment),
+  });
   const driver =
     options.driver ??
-    new PuppeteerChrome({ executablePath: config.chrome.executablePath, profileDir: config.chrome.profileDir });
-  const browser = new BrowserService({
+    new DirectChrome({ executablePath: config.chrome.executablePath, profileDir: config.chrome.profileDir });
+  browser = new BrowserService({
     config,
     sessions,
     driver,
@@ -81,13 +89,10 @@ export function createContext(config: Config, options: ServerOptions = {}): AppC
     browser,
     plans: new PlanStore({ now }),
     locks: new EnvironmentLocks(),
-    audit: options.audit ?? new AuditLog(config.audit.dir, {
-        now,
-        logger,
-        environmentDirs: new Map(Object.entries(config.environments).flatMap(([name, environment]) => (environment.audit ? [[name, environment.audit.dir] as [string, string]] : []))),
-      }),
+    audit: options.audit ?? new AuditLog(config.audit.dir, { now, logger, environmentDirs: environmentDirs(config) }),
     logger,
     clientFor,
+    forgetClient: clientFor.forget,
     exports: new ExportStore({ now }),
     exportedBy: `${SERVER_NAME} ${SERVER_VERSION}`,
     evaluationPollMs: options.evaluationPollMs ?? 5000,
@@ -280,6 +285,8 @@ async function main(): Promise<void> {
   const running = await startServer(config);
   stderrLogger.info(`${SERVER_NAME} ${SERVER_VERSION} listening on ${running.url}`);
   stderrLogger.info(`Audit log: ${config.audit.dir}`);
+  stderrLogger.info('Type "reload" to read config.json again, "status" or "help".');
+  listenToConsole(running.context, stderrLogger, running.sessionCount);
 
   let stopping = false;
   const stop = (signal: string) => {

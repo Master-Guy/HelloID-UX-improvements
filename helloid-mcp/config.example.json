@@ -33,7 +33,7 @@
       "allowReadSelfService": false,
       "allowWriteSelfService": false,
       "api": { "key": "REPLACE-WITH-THE-API-KEY", "secret": "REPLACE-WITH-THE-API-SECRET" },
-      "login": { "provider": "Microsoft", "username": "someone@example.com" }
+      "login": { "provider": "Local", "username": "someone", "password": "%HELLOID_TRAINING_PASSWORD%" }
     }
   }
 }

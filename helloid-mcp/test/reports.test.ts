@@ -137,4 +137,44 @@ describe('helloid_check_references', () => {
     assert.equal(result.couldNotCheck.length, 1);
     assert.match(result.couldNotCheck[0], /^Schedules: HelloID answered 500/);
   });
+
+  it('reads an item that failed once more', async () => {
+    let calls = 0;
+    fake.route('GET', `/service/rules/api/rules/${IDS.r2}`, () => (++calls === 1 ? { status: 503, body: 'busy' } : { body: data.rules[IDS.r2] }));
+    const result = await callOk(client, 'helloid_check_references', { environment: 'training' });
+    assert.equal(calls, 2);
+    assert.deepEqual(result.couldNotCheck, []);
+    assert.ok(result.items.some((f: any) => f.name === 'Sales get Alpha'));
+  });
+
+  it('a page with an offset takes the run of the first page; the first page runs again', async () => {
+    const rulesRead = () => fake.state.gatewayRequests.filter((r) => r.path.startsWith('/service/rules/api/rules/') && r.method === 'GET').length;
+    const first = await callOk(client, 'helloid_check_references', { environment: 'training', limit: 4 });
+    const reads = rulesRead();
+    assert.ok(reads > 0);
+    assert.match(first.checkedAt, /^\d{4}-/);
+    const second = await callOk(client, 'helloid_check_references', { environment: 'training', offset: 4, limit: 4 });
+    assert.equal(rulesRead(), reads, 'not read again');
+    assert.equal(second.checkedAt, first.checkedAt);
+    assert.deepEqual([second.total, second.items.length, second.findings], [9, 4, 9]);
+    await callOk(client, 'helloid_check_references', { environment: 'training', limit: 4 });
+    assert.equal(rulesRead(), reads * 2, 'offset 0 checks again');
+  });
+
+  it('groups the findings by kind and problem', async () => {
+    const result = await callOk(client, 'helloid_check_references', { environment: 'training', group: true });
+    assert.equal(result.findings, 9);
+    assert.equal(result.items.reduce((n: number, g: any) => n + g.count, 0), 9);
+    assert.equal(result.total, result.items.length);
+    for (const g of result.items) assert.deepEqual(Object.keys(g).sort(), ['count', 'kind', 'names', 'problem']);
+  });
+});
+
+describe('groupFindings', () => {
+  it('counts the items per problem and lists at most GROUP_NAMES names, the largest group first', async () => {
+    const { groupFindings, GROUP_NAMES } = await import('../src/tools/reports.ts');
+    const many = Array.from({ length: GROUP_NAMES + 5 }, (_, i) => ({ kind: 'notification', id: String(i), name: `n${i}`, problem: 'gone' }));
+    const groups = groupFindings([{ kind: 'schedule', id: 's', name: 'S', problem: 'gone' }, ...many]);
+    assert.deepEqual(groups.map((g) => [g.kind, g.count, g.names.length]), [['notification', GROUP_NAMES + 5, GROUP_NAMES], ['schedule', 1, 1]]);
+  });
 });

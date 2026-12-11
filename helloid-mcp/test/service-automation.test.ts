@@ -898,6 +898,25 @@ describe('secrets in scripts', () => {
     }
   });
 
+  it('a name never takes a text on the next line', () => {
+    const script = '$headers = @{\n  Authorization = "Bearer $AccessToken"\n  "Content-Type" = "application/json"\n}';
+    assert.equal(maskScript(script), script);
+    assert.equal(maskScript('$token =\n"next line"'), '$token =\n"next line"');
+    assert.equal(maskScript('$token\t= "same line"'), '$token\t= "***"');
+  });
+
+  it('a URL without credentials is no secret', () => {
+    for (const script of [
+      '$tokenUri = "https://login.microsoftonline.com/$tenantId/oauth2/v2.0/token"',
+      "$TokenEndpoint = 'https://example.com/oauth/token?grant_type=client_credentials'",
+    ]) {
+      assert.equal(maskScript(script), script, script);
+    }
+    assert.equal(maskScript('$tokenUrl = "https://user:pa55@example.com/x"'), '$tokenUrl = "***"');
+    assert.equal(maskScript('$apiKeyUrl = "https://example.com/x?api_key=abc123"'), '$apiKeyUrl = "***"');
+    assert.equal(maskScript('$secretUrl = "https://example.com/x?sig=abc"'), '$secretUrl = "***"');
+  });
+
   it('several literals of one name cannot be told apart, unless nothing changed', () => {
     const script = '$password = "a"\n$password = "b"';
     assert.equal(restoreScript(maskScript(script), script), script);

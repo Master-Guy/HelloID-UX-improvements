@@ -140,7 +140,9 @@ export const login = defineTool({
     'Starts the interactive login for an environment: opens (or reuses) its tab in the server\'s Chrome window and brings ' +
     'the window to the front. The user logs in there (Microsoft account, MFA); the server never sees the password. ' +
     'Returns when logged in, or after 10 minutes with a timeout. After the login Chrome is closed (config chrome.closeAfterLogin, ' +
-      'default true; the session stays in the server). Changes nothing in HelloID. Works in every mode.',
+      'default true; the session stays in the server). With login.password in the config (local accounts only) the server ' +
+      'logs in by itself over HTTP, without Chrome, and the other tools do that too when there is no session: this tool is ' +
+      'then only needed to log in again right away. Changes nothing in HelloID. Works in every mode.',
   access: 'none',
   environment: true,
   input: {},

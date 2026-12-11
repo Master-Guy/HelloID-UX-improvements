@@ -243,6 +243,8 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
       if (tool.environment && environmentName !== null) {
         environment = resolveEnvironment(context, environmentName);
         requireAccess(context.config, environment.name, environment.config, tool.access);
+        // With login.password: logged in by itself, when the session is missing or expired
+        if (tool.access !== 'none') await environment.client.ensureSession();
         // The session and browser tools (access none) need no gateway; the others are Provisioning
         // tools. Not logged in: the tool itself says so, when it needs the session.
         if (tool.area) {

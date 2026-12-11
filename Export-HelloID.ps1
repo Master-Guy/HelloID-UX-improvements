@@ -1120,7 +1120,7 @@ function Get-ApiLabel([string] $Path, $Item, [int] $Index) {
 # Lines that look like they have a secret in them. Scripts are free text: these are only
 # reported, by their line numbers, never with what they say.
 $InlineSecret = @(
-    '(?i)(secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\w.\-''"\]]*\s*[:=]\s*(\[\w+\]\s*)?["''](?!\s*(\$|\{\{|["'']))[^"'']{3,}["'']'
+    '(?i)(secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\w.\-''"\]]*\s*[:=]\s*(\[\w+\]\s*)?["''](?!\s*(\$|\{\{|["'']|https?://[^\s@"'']*["'']))[^"'']{3,}["'']'
     '(?i)(client_secret|passw(or)?d|pwd|api[-_]?key|token)=(?![$"''{%\s])[^\s;&"'']{4,}'
     '(?i)ConvertTo-SecureString\s+(-String\s+)?["''](?![$"''])'
     '(?i)\b(Basic|Bearer)\s+[a-z0-9+/_.=-]{16,}'

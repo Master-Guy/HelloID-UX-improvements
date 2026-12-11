@@ -8,7 +8,7 @@ import { ACTION_PATHS, GATEWAY } from '../helloid/endpoints.ts';
 import { rowsOf } from '../helloid/exports.ts';
 import { errorMessage } from '../log.ts';
 import { requireAccess } from '../safety.ts';
-import { readHistory, readTargetSystems } from './actions.ts';
+import { batchesOf, DEFAULT_BATCH_GAP_MINUTES, readHistory, readTargetSystems } from './actions.ts';
 import type { AppContext } from './context.ts';
 import { bool, defineTool, num, readAnnotations, type ResolvedEnvironment, resolveEnvironment, str, type ToolGroup } from './helpers.ts';
 
@@ -58,9 +58,22 @@ const runInfo = z.object({
   stageFailed: z.boolean().nullable(),
 });
 
+/** The newest actions read to find the latest batch. */
+export const HEALTH_HISTORY_TAKE = 2000;
+
 const failedActions = z.object({
-  count: z.number().nullable().describe('The number of actions with result Error in the history'),
+  count: z.number().nullable().describe('The number of actions with result Error in the whole history (old ones included)'),
   exceededTotalRowCountLimit: z.boolean().nullable().describe('true: HelloID counts at most 5000, there are more'),
+  latestBatch: z
+    .object({
+      firstCreatedOn: z.string().nullable(),
+      lastCreatedOn: z.string().nullable(),
+      actions: z.number().describe('The number of actions in the latest batch'),
+      failed: z.number().describe('The number of them with result Error'),
+      complete: z.boolean().describe(`false: the batch has more actions than the newest ${HEALTH_HISTORY_TAKE} that were read`),
+    })
+    .nullable()
+    .describe(`The latest batch of actions (a batch ends after ${DEFAULT_BATCH_GAP_MINUTES} minutes without actions); null without actions`),
 });
 
 const environmentHealth = z.object({
@@ -118,8 +131,26 @@ async function checkEnvironment(environment: ResolvedEnvironment, signal: AbortS
         : null;
     }),
     run(async () => {
-      const answer = await readHistory(environment, { take: 1, results: [0] }, signal);
-      return { count: num(answer?.totalRowCount), exceededTotalRowCountLimit: bool(answer?.exceededTotalRowCountLimit) };
+      const [errors, newest] = await Promise.all([
+        readHistory(environment, { take: 1, results: [0] }, signal),
+        readHistory(environment, { take: HEALTH_HISTORY_TAKE }, signal),
+      ]);
+      const rows = rowsOf(newest).map((r: Any) => ({ createdOn: str(r?.createdOn), result: num(r?.result) }));
+      const batches = batchesOf(rows, DEFAULT_BATCH_GAP_MINUTES * 60_000);
+      const latest = batches[0];
+      return {
+        count: num(errors?.totalRowCount),
+        exceededTotalRowCountLimit: bool(errors?.exceededTotalRowCountLimit),
+        latestBatch: latest
+          ? {
+              firstCreatedOn: latest.firstCreatedOn,
+              lastCreatedOn: latest.lastCreatedOn,
+              actions: latest.rows.length,
+              failed: latest.rows.filter((r) => r.result === 0).length,
+              complete: batches.length > 1 || rows.length < HEALTH_HISTORY_TAKE,
+            }
+          : null,
+      };
     }),
   ]);
   const checks = { blockedAny, orphanedEntitlementsAny, referenceCleanerActive, snapshots, latestEvaluationRun, failedActions: failed };
@@ -134,10 +165,12 @@ async function checkEnvironment(environment: ResolvedEnvironment, signal: AbortS
   }
   const lastRun = latestEvaluationRun.value;
   if (lastRun?.stageFailed === true) problems.push(`the latest ${lastRun.enforce ? 'enforcement' : 'evaluation'} run (${lastRun.id}) has a failed stage`);
-  const count = failed.value?.count ?? 0;
-  if (count > 0) {
+  // Only the latest batch: older failures may have been solved since
+  const latest = failed.value?.latestBatch;
+  if (latest && latest.failed > 0) {
     problems.push(
-      `${count}${failed.value?.exceededTotalRowCountLimit ? '+' : ''} failed (Error) action(s) in the history (helloid_list_action_history with results ["Error"])`,
+      `${latest.failed}${latest.complete ? '' : '+'} of the ${latest.actions}${latest.complete ? '' : '+'} action(s) in the latest batch ` +
+        `(${latest.firstCreatedOn} - ${latest.lastCreatedOn}) failed (helloid_list_action_history with lastBatches 1 and results ["Error"])`,
     );
   }
   return { checks, problems };
@@ -147,10 +180,12 @@ export const checkHealth = defineTool({
   name: 'helloid_check_health',
   title: 'Check the health of environments',
   description:
-    'Checks one environment, or (without environment) every environment the server is logged in to: whether entitlement ' +
+    'Checks one environment, or (without environment) every environment the server is logged in to or can log in to by itself ' +
+    '(login.password): whether entitlement ' +
     'actions are blocked, orphaned entitlements, whether the reference cleaner is active, the latest snapshot of each ' +
-    'target system, the latest evaluation run (time, state, enforced), and the number of failed (Error) actions in the ' +
-    'history, with a short list of problems. Each check is read on its own: one that fails is reported as failed, the ' +
+    'target system, the latest evaluation run (time, state, enforced), and the failed (Error) actions: in the whole ' +
+    `history, and in the latest batch of actions (a batch ends after ${DEFAULT_BATCH_GAP_MINUTES} minutes without actions; ` +
+    'only those are a problem, older ones may have been solved since), with a short list of problems. Each check is read on its own: one that fails is reported as failed, the ' +
     'others still answer. Environments that are not logged in are listed as such. Changes nothing. Works in every mode.',
   access: 'none',
   environment: false,
@@ -159,7 +194,7 @@ export const checkHealth = defineTool({
       .string()
       .min(1)
       .optional()
-      .describe('One environment, as in config.json; leave it out for every environment the server is logged in to'),
+      .describe('One environment, as in config.json; leave it out for every environment the server is logged in to (or can log in to with login.password)'),
   },
   output: { environments: z.array(environmentHealth) },
   annotations: readAnnotations,
@@ -169,6 +204,15 @@ export const checkHealth = defineTool({
       names.map(async (name) => {
         const environment = resolveEnvironment(context, name);
         requireAccess(context.config, name, environment.config, 'read');
+        // With login.password: logged in by itself
+        if (environment.session.state !== 'logged-in' && environment.client.logsInByItself) {
+          try {
+            await environment.client.ensureSession();
+          } catch (error) {
+            const { loggedIn, state: sessionState } = environment.session;
+            return { environment: name, loggedIn, sessionState, checks: null, problems: [errorMessage(error)] };
+          }
+        }
         const state = environment.session.state;
         if (state !== 'logged-in') {
           return { environment: name, loggedIn: false, sessionState: state, checks: null, problems: [] };

@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { redactTokens } from './helloid/client.ts';
+import type { Config } from './config.ts';
 import type { Logger } from './log.ts';
 import { isSecretEntryValue, SECRET_MASK, SECRET_NAME } from './safety.ts';
 
@@ -62,12 +63,18 @@ export function maskForAudit(value: unknown, key?: string): unknown {
 export interface AuditWriter {
   /** strict: a failure to write is thrown (the call must then be refused); otherwise it is logged. */
   write(entry: Omit<AuditEntry, 'time'>, options?: { strict?: boolean }): Promise<void>;
+  /** The folders of a reloaded config.json. */
+  reconfigure?(config: Config): void;
 }
 
+/** The environments with their own audit folder. */
+export const environmentDirs = (config: Config): Map<string, string> =>
+  new Map(Object.entries(config.environments).flatMap(([name, environment]) => (environment.audit ? [[name, environment.audit.dir] as [string, string]] : [])));
+
 export class AuditLog implements AuditWriter {
-  private readonly dir: string;
+  private dir: string;
   /** The folders of environments that have their own. */
-  private readonly dirs: ReadonlyMap<string, string>;
+  private dirs: ReadonlyMap<string, string>;
   private readonly now: () => number;
   private readonly logger: Logger;
   private queue: Promise<void> = Promise.resolve();
@@ -77,6 +84,11 @@ export class AuditLog implements AuditWriter {
     this.dirs = options.environmentDirs ?? new Map();
     this.now = options.now ?? Date.now;
     this.logger = options.logger;
+  }
+
+  reconfigure(config: Config): void {
+    this.dir = config.audit.dir;
+    this.dirs = environmentDirs(config);
   }
 
   /** The folder of an environment (audit.dir, or its own). */

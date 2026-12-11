@@ -180,6 +180,95 @@ export const historyRow = z.object({
   resultLabel: z.string().nullable(),
 });
 export type HistoryRow = z.infer<typeof historyRow>;
+
+/** The most rows of the history a grouped list reads (HelloID counts at most 5000). */
+export const HISTORY_GROUP_TAKE = 5000;
+
+/** Minutes without actions that end a batch of the history. */
+export const DEFAULT_BATCH_GAP_MINUTES = 3;
+
+export interface Batch<T> {
+  firstCreatedOn: string | null;
+  lastCreatedOn: string | null;
+  rows: T[];
+}
+
+const timeOf = (row: { createdOn: string | null }) => {
+  const t = row.createdOn ? Date.parse(row.createdOn) : NaN;
+  return Number.isNaN(t) ? -Infinity : t;
+};
+
+/**
+ * The rows in batches by time, the newest batch first: more than gapMs without an action between two
+ * actions starts a new batch (the actions of one run come close together, the runs hours apart).
+ */
+export function batchesOf<T extends { createdOn: string | null }>(rows: readonly T[], gapMs: number): Array<Batch<T>> {
+  const sorted = [...rows].sort((a, b) => timeOf(b) - timeOf(a));
+  const batches: Array<Batch<T>> = [];
+  let previous = Infinity;
+  for (const row of sorted) {
+    const t = timeOf(row);
+    let batch = batches.at(-1);
+    if (!batch || previous - t > gapMs) {
+      batch = { firstCreatedOn: row.createdOn, lastCreatedOn: row.createdOn, rows: [] };
+      batches.push(batch);
+    }
+    batch.rows.push(row);
+    if (row.createdOn) batch.firstCreatedOn = row.createdOn;
+    previous = t;
+  }
+  return batches;
+}
+
+export const batchInfo = z.object({
+  firstCreatedOn: z.string().nullable(),
+  lastCreatedOn: z.string().nullable(),
+  actions: z.number().describe('The number of actions in the batch (all results)'),
+  listed: z.number().describe('The number of them that match the results filter'),
+});
+
+export const historyGroup = z.object({
+  systemId: z.string().nullable(),
+  systemName: z.string().nullable(),
+  entitlementType: z.string().nullable(),
+  operation: z.number().nullable(),
+  operationLabel: z.string().nullable(),
+  result: z.number().nullable(),
+  resultLabel: z.string().nullable(),
+  actions: z.number().describe('The number of actions in this group'),
+  persons: z.number().describe('The number of different persons'),
+  firstCreatedOn: z.string().nullable(),
+  lastCreatedOn: z.string().nullable(),
+  sampleActionId: z.string().nullable().describe('The newest action of the group (for helloid_get_action_logging)'),
+});
+type HistoryGroup = z.infer<typeof historyGroup>;
+
+/** The rows per target system, entitlement type, operation and result, the most actions first. */
+export function groupHistory(rows: readonly HistoryRow[]): HistoryGroup[] {
+  const groups = new Map<string, HistoryGroup & { personIds: Set<string | null> }>();
+  for (const r of rows) {
+    const key = [r.systemId, r.entitlementType, r.operation, r.result].join('|');
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        systemId: r.systemId, systemName: r.systemName, entitlementType: r.entitlementType, operation: r.operation,
+        operationLabel: r.operationLabel, result: r.result, resultLabel: r.resultLabel, actions: 0, persons: 0,
+        firstCreatedOn: r.createdOn, lastCreatedOn: r.createdOn, sampleActionId: r.actionId, personIds: new Set(),
+      };
+      groups.set(key, group);
+    }
+    group.actions++;
+    group.personIds.add(r.personId);
+    if (r.createdOn && (!group.firstCreatedOn || r.createdOn < group.firstCreatedOn)) group.firstCreatedOn = r.createdOn;
+    if (r.createdOn && (!group.lastCreatedOn || r.createdOn > group.lastCreatedOn)) {
+      group.lastCreatedOn = r.createdOn;
+      group.sampleActionId = r.actionId;
+    }
+  }
+  return [...groups.values()]
+    .map(({ personIds, ...group }) => ({ ...group, persons: personIds.size }))
+    .sort((a, b) => b.actions - a.actions);
+}
 export const toHistoryRow = (r: Any, names: Map<string, string>): HistoryRow => ({
   ...baseRow(r, names),
   runId: str(r?.runId),
@@ -276,7 +365,13 @@ export const listActionHistory = defineTool({
     'the person, the entitlement (system, type, name), the operation (0 Grant, 1 Revoke, 2 Update), the result (0 Error, ' +
     '1 Success, 2 Skipped, 3 Canceled), with labels, the run, the rules it came from, and when it was created and ' +
     'finished. Filters: search (HelloID\'s own search, e.g. a person\'s name), results, operations, types, systemIds ' +
-    '(codes or labels). HelloID counts at most 5000 rows (then exceededTotalRowCountLimit is true). ' +
+    '(codes or labels). HelloID counts at most 5000 rows (then exceededTotalRowCountLimit is true). group: one row per ' +
+    'target system, entitlement type, operation and result over the newest 5000 actions (number of actions and persons, ' +
+    'first and last time, the newest action ID), instead of one row per action: the short way to see what keeps failing. ' +
+    `lastBatches: only the newest batches of actions. A batch ends where no action was made for batchGapMinutes (default ` +
+    `${DEFAULT_BATCH_GAP_MINUTES}); the actions of one run come together. The batches are made of all actions (the newest ` +
+    '5000), and the results filter is applied to them afterwards: lastBatches 1 with results ["Error"] gives what failed ' +
+    'in the latest batch, not old failures that were solved since (an empty list when nothing failed). Works with group. ' +
     'helloid_get_action_logging gives the log messages of one action. Changes nothing. Works in every mode.',
   access: 'read',
   environment: true,
@@ -286,26 +381,39 @@ export const listActionHistory = defineTool({
     operations: z.array(codeOrLabel).optional().describe('Only these operations: 0 Grant, 1 Revoke, 2 Update (codes or labels)'),
     types: z.array(codeOrLabel).optional().describe('Only these entitlement types: 1 Account, 2 AccountAccess, 3 Permission'),
     systemIds: z.array(z.string().min(1)).optional().describe('Only actions on these target systems'),
+    group: z.boolean().default(false).describe('One row per target system, entitlement type, operation and result (counts), instead of one per action'),
+    lastBatches: z.number().int().min(1).max(100).optional().describe('Only the newest batches of actions (1: the latest run)'),
+    batchGapMinutes: z
+      .number()
+      .positive()
+      .max(1440)
+      .default(DEFAULT_BATCH_GAP_MINUTES)
+      .describe(`Minutes without actions that end a batch. Default ${DEFAULT_BATCH_GAP_MINUTES}.`),
     ...pagingInput,
   },
   output: {
-    ...pageOutput(historyRow, 'The actions of the history'),
+    ...pageOutput(z.union([historyRow, historyGroup]), 'The actions of the history (with group: the groups of them)'),
+    actions: z.number().optional().describe('With group: the number of actions read and grouped'),
+    batches: z.array(batchInfo).optional().describe('With lastBatches: the batches, the newest first'),
     exceededTotalRowCountLimit: z.boolean().nullable().describe('HelloID\'s own flag: true when there are more rows than it counts (5000)'),
     warnings: z.array(z.string()).describe('Filters HelloID did not apply to the rows it answered'),
   },
   annotations: readAnnotations,
   async handler(call) {
-    const { search, offset, limit } = call.args;
+    const { search, offset, limit, group, lastBatches, batchGapMinutes } = call.args;
     const results = (call.args.results ?? []).map((v) => codeOf(v, RESULT_LABELS, 'result'));
     const operations = (call.args.operations ?? []).map((v) => codeOf(v, OPERATION_LABELS, 'operation'));
     const types = (call.args.types ?? []).map(typeCodeOf);
     const systems = call.args.systemIds ?? [];
     const environment = call.environment;
+    const take = group || lastBatches ? HISTORY_GROUP_TAKE : offset + limit;
+    // Batches are cut from all actions: the results filter is applied after (else an old failure looks like the latest)
+    const sentResults = lastBatches ? [] : results;
     const [answer, names] = await Promise.all([
-      readHistory(environment, { take: offset + limit, search, results, operations, types, systems }, call.signal),
+      readHistory(environment, { take, search, results: sentResults, operations, types, systems }, call.signal),
       systemNames(environment, call.signal),
     ]);
-    const rows = rowsOf(answer).map((r) => toHistoryRow(r, names));
+    let rows = rowsOf(answer).map((r) => toHistoryRow(r, names));
     // The operations, types and systems filters were not recorded on HelloID's page (see DESIGN.md's
     // Unknowns): say so when HelloID answered rows that do not match them
     const warnings: string[] = [];
@@ -314,20 +422,50 @@ export const listActionHistory = defineTool({
         warnings.push(`HelloID answered rows that do not match the ${name} filter: it may not support it.`);
       }
     };
-    check('results', results, (r) => r.result);
+    if (!lastBatches) check('results', results, (r) => r.result);
     check('operations', operations, (r) => r.operation);
     check('types', types, (r) => entitlementTypeOf(r.entitlementType)?.code);
     check('systemIds', systems, (r) => r.systemId);
+    const exceeded = bool(answer?.exceededTotalRowCountLimit);
+    const more = exceeded ? ' HelloID counts at most 5000: there are more.' : '';
+    const warned = () => (warnings.length ? ` ${warnings.join(' ')}` : '');
+
+    if (lastBatches) {
+      const read = rows.slice(0, HISTORY_GROUP_TAKE);
+      const all = batchesOf(read, batchGapMinutes * 60_000);
+      const chosen = all.slice(0, lastBatches);
+      const matches = (row: HistoryRow) => !results.length || results.includes(row.result as number);
+      const batches = chosen.map((b) => ({
+        firstCreatedOn: b.firstCreatedOn,
+        lastCreatedOn: b.lastCreatedOn,
+        actions: b.rows.length,
+        listed: b.rows.filter(matches).length,
+      }));
+      rows = chosen.flatMap((b) => b.rows).filter(matches);
+      const helloIdHasMore = exceeded || (num(answer?.totalRowCount) ?? 0) > read.length;
+      if (chosen.length === all.length && helloIdHasMore) warnings.push(`The oldest batch may be incomplete: only the newest ${read.length} actions were read.`);
+      const listed = group ? groupHistory(rows) : rows;
+      const result = { ...page<HistoryRow | HistoryGroup>(listed, offset, limit), actions: rows.length, batches, exceededTotalRowCountLimit: exceeded, warnings };
+      const span = batches.length ? ` (${batches.at(-1)!.firstCreatedOn} - ${batches[0]!.lastCreatedOn})` : '';
+      const what = `${results.length ? 'matching ' : ''}action(s) in the latest ${batches.length} batch(es)${span}`;
+      const noun = group ? `group(s) of the ${rows.length} ${what}` : what;
+      return { summary: `${pageText(result, noun)}${warned()}`, structured: result };
+    }
+    if (group) {
+      const read = rows.slice(0, HISTORY_GROUP_TAKE);
+      const result = { ...page<HistoryRow | HistoryGroup>(groupHistory(read), offset, limit), actions: read.length, exceededTotalRowCountLimit: exceeded, warnings };
+      return { summary: `${pageText(result, `group(s) of the newest ${read.length} action(s) in the history`)}${more}${warned()}`, structured: result };
+    }
     const result = {
       total: num(answer?.totalRowCount) ?? rows.length,
       offset,
       limit,
       items: rows.slice(offset, offset + limit),
-      exceededTotalRowCountLimit: bool(answer?.exceededTotalRowCountLimit),
+      exceededTotalRowCountLimit: exceeded,
       warnings,
     };
-    const more = result.exceededTotalRowCountLimit ? ' HelloID counts at most 5000: there are more.' : '';
-    return { summary: `${pageText(result, 'action(s) in the history')}${more}${warnings.length ? ` ${warnings.join(' ')}` : ''}`, structured: result };
+    const hint = result.total > limit ? ' lastBatches: 1 gives only the latest run; group: true one row per system, operation and result.' : '';
+    return { summary: `${pageText(result, 'action(s) in the history')}${more}${warned()}${hint}`, structured: result };
   },
 });
 

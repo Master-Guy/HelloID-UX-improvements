@@ -182,6 +182,58 @@ describe('helloid_list_action_history', () => {
     assert.deepEqual(ignored.warnings, ['HelloID answered rows that do not match the operations filter: it may not support it.']);
   });
 
+  it('groups the newest 5000 actions per system, type, operation and result', async () => {
+    const result = await callOk(client, 'helloid_list_action_history', { environment: 'training', group: true });
+    assert.equal(requests(HISTORY)[0]!.query.get('take'), '5000');
+    assert.equal(result.actions, 4);
+    assert.equal(result.items.reduce((n: number, g: any) => n + g.actions, 0), 4);
+    assert.ok(result.items.every((g: any, i: number, all: any[]) => i === 0 || all[i - 1].actions >= g.actions), 'the largest group first');
+    const failed = result.items.find((g: any) => g.sampleActionId === ACTION_IDS.failed1);
+    assert.deepEqual([failed.resultLabel, failed.operationLabel, failed.persons], ['Error', 'Grant', 1]);
+    assert.equal(failed.actionId, undefined, 'a group, not an action');
+  });
+
+  describe('lastBatches', () => {
+    // Two runs an hour apart: failed1 and success1 at 10:00 (seconds apart), failed2 and skipped1 at 09:00
+    const twoRuns = () => {
+      const [failed1, success1, failed2, skipped1] = actions.actionHistory;
+      failed1.createdOn = '2026-03-01T10:00:40.000Z';
+      success1.createdOn = '2026-03-01T10:00:00.000Z';
+      failed2.createdOn = '2026-03-01T09:00:30.000Z';
+      skipped1.createdOn = '2026-03-01T09:00:00.000Z';
+    };
+
+    it('gives what failed in the latest batch, with the results filter applied after the batches are cut', async () => {
+      twoRuns();
+      const result = await callOk(client, 'helloid_list_action_history', { environment: 'training', lastBatches: 1, results: ['Error'] });
+      assert.deepEqual(result.items.map((i: any) => i.actionId), [ACTION_IDS.failed1]);
+      assert.deepEqual(result.batches, [{ firstCreatedOn: '2026-03-01T10:00:00.000Z', lastCreatedOn: '2026-03-01T10:00:40.000Z', actions: 2, listed: 1 }]);
+      const query = requests(HISTORY)[0]!.query;
+      assert.deepEqual([query.get('take'), query.has('results')], ['5000', false]);
+
+      const two = await callOk(client, 'helloid_list_action_history', { environment: 'training', lastBatches: 2, results: ['Error'] });
+      assert.deepEqual(two.items.map((i: any) => i.actionId), [ACTION_IDS.failed1, ACTION_IDS.failed2]);
+      assert.deepEqual(two.batches.map((b: any) => [b.actions, b.listed]), [[2, 1], [2, 1]]);
+    });
+
+    it('an old failure that was solved since is not listed', async () => {
+      twoRuns();
+      actions.actionHistory[0].result = 1;
+      const result = await callOk(client, 'helloid_list_action_history', { environment: 'training', lastBatches: 1, results: ['Error'] });
+      assert.deepEqual([result.total, result.batches[0].actions, result.batches[0].listed], [0, 2, 0]);
+    });
+
+    it('the gap is configurable, and works with group', async () => {
+      twoRuns();
+      const wide = await callOk(client, 'helloid_list_action_history', { environment: 'training', lastBatches: 1, batchGapMinutes: 120 });
+      assert.deepEqual([wide.total, wide.batches[0].actions], [4, 4]);
+      const narrow = await callOk(client, 'helloid_list_action_history', { environment: 'training', lastBatches: 1, batchGapMinutes: 0.5 });
+      assert.deepEqual(narrow.items.map((i: any) => i.actionId), [ACTION_IDS.failed1], '40 seconds apart is more than half a minute');
+      const grouped = await callOk(client, 'helloid_list_action_history', { environment: 'training', lastBatches: 1, group: true });
+      assert.deepEqual([grouped.actions, grouped.items.reduce((n: number, g: any) => n + g.actions, 0)], [2, 2]);
+    });
+  });
+
   it('refuses an unknown label', async () => {
     const result = await callTool(client, 'helloid_list_action_history', { environment: 'training', results: ['Failed'] });
     assert.equal(result.isError, true);
@@ -253,6 +305,23 @@ describe('blocked', () => {
   });
 });
 
+describe('batchesOf', () => {
+  it('starts a batch after more than the gap without actions, the newest batch first', async () => {
+    const { batchesOf } = await import('../src/tools/actions.ts');
+    const at = (t: string) => ({ createdOn: `2026-03-01T${t}Z` });
+    const batches = batchesOf([at('09:00:00'), at('14:05:20'), at('09:02:59'), at('14:05:18'), at('09:06:00')], 3 * 60_000);
+    assert.deepEqual(
+      batches.map((b) => [b.firstCreatedOn, b.lastCreatedOn, b.rows.length]),
+      [
+        ['2026-03-01T14:05:18Z', '2026-03-01T14:05:20Z', 2],
+        ['2026-03-01T09:06:00Z', '2026-03-01T09:06:00Z', 1],
+        ['2026-03-01T09:00:00Z', '2026-03-01T09:02:59Z', 2],
+      ],
+    );
+    assert.deepEqual(batchesOf([], 1000), []);
+  });
+});
+
 describe('helloid_check_health', () => {
   it('checks one environment and lists the problems', async () => {
     data.evaluationRuns[0].stageFailed = true;
@@ -278,15 +347,21 @@ describe('helloid_check_health', () => {
     assert.deepEqual(checks.latestEvaluationRun.value, {
       id: IDS.run2, startDateUtc: '2026-01-20T10:00:00Z', endDateUtc: '2026-01-20T10:01:00Z', state: 3, enforce: false, stageFailed: true,
     });
-    assert.deepEqual(checks.failedActions.value, { count: 2, exceededTotalRowCountLimit: false });
+    assert.deepEqual(checks.failedActions.value, {
+      count: 2,
+      exceededTotalRowCountLimit: false,
+      latestBatch: { firstCreatedOn: '2026-03-01T09:00:00.000Z', lastCreatedOn: '2026-03-01T09:00:00.000Z', actions: 4, failed: 2, complete: true },
+    });
     assert.deepEqual(health.problems, [
       'entitlement actions are blocked, waiting for approval (helloid_list_blocked)',
       'the latest snapshot of "Beta Cloud" failed: No valid agent found to perform action',
       `the latest evaluation run (${IDS.run2}) has a failed stage`,
-      '2 failed (Error) action(s) in the history (helloid_list_action_history with results ["Error"])',
+      '2 of the 4 action(s) in the latest batch (2026-03-01T09:00:00.000Z - 2026-03-01T09:00:00.000Z) failed ' +
+        '(helloid_list_action_history with lastBatches 1 and results ["Error"])',
     ]);
-    const failed = requests(HISTORY)[0]!.query;
-    assert.deepEqual([failed.get('take'), failed.getAll('results')], ['1', ['0']]);
+    const queries = requests(HISTORY).map((r) => r.query);
+    assert.ok(queries.some((q) => q.get('take') === '1' && q.getAll('results').join() === '0'), 'the count of all errors');
+    assert.ok(queries.some((q) => q.get('take') === '2000' && !q.has('results')), 'the newest actions, all results');
     assert.equal(requests('/service/rule-evaluation/api/evaluation/runs')[0]!.query.get('take'), '1');
   });
 

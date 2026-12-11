@@ -19,7 +19,8 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_list_environments`, `helloid_list_identity_providers`, `helloid_login`, `helloid_logout`, `helloid_browser_show`, `helloid_browser_hide`, `helloid_browser_close` | Session and browser; `helloid_list_identity_providers` lists the identity providers on an environment's sign-in page (no login needed) and whether `login.provider` is among them | any mode |
 | `helloid_list_target_systems`, `helloid_get_target_system` | Target systems, with their entitlement types (Account, Account Access, Permission); get = the userscript's export of the system (configuration, scripts, resources, agents, dependencies, used by, notifications, rules) plus the systems depending on it | mode `read` |
 | `helloid_list_source_systems`, `helloid_get_source_system` | Source systems (get = the userscript's export) | mode `read` |
-| `helloid_list_business_rules`, `helloid_get_business_rule` | Rules overview; one rule with conditions, entitlements and condition summary | mode `read` |
+| `helloid_list_business_rules`, `helloid_get_business_rule` | Rules overview with their labels (filters `label`, `search`); one rule with conditions, entitlements and condition summary | mode `read` |
+| `helloid_list_rule_labels` | The labels ("Categories") of the business rules, with the number of rules and the first rule names; `search` | mode `read` |
 | `helloid_list_entitlements` | All entitlements rules can have | mode `read` |
 | `helloid_list_toxic_combinations`, `helloid_get_toxic_combination` | Toxic policies | mode `read` |
 | `helloid_list_notifications`, `helloid_get_notification`, `helloid_list_notification_systems`, `helloid_get_notification_system`, `helloid_list_custom_events`, `helloid_get_custom_event` | Notifications, notification systems, custom events | mode `read` |
@@ -28,13 +29,13 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_list_granted_entitlements` | Granted entitlements of one person, one system, or all | mode `read` |
 | `helloid_list_evaluation_runs`, `helloid_get_evaluation_report`, `helloid_get_evaluation_logging` | Evaluation runs, a run's report, its logging | mode `read` |
 | `helloid_export_everything` | The userscript's "Export everything" backup file | mode `read` |
-| `helloid_report_rules_without_entitlements`, `helloid_report_rules_without_persons`, `helloid_report_rules_for_entitlement`, `helloid_report_system_access`, `helloid_check_references` | Reports: combined reads | mode `read` |
+| `helloid_report_rules_without_entitlements`, `helloid_report_rules_without_persons`, `helloid_report_rules_for_entitlement`, `helloid_report_system_access`, `helloid_check_references` | Reports: combined reads (`helloid_check_references`: `group: true` for one row per problem; later pages reuse the first page's run) | mode `read` |
 | `helloid_evaluate_rule_persons` | The persons a stored or unsaved rule would match (HelloID's preview) | `allowEvaluate` |
 | `helloid_start_evaluation` | A full evaluation, always without enforcement; optionally waits and summarises the report | `allowEvaluate` |
 | `helloid_list_entitlement_actions` | The pending (open) entitlement actions: person, entitlement, operation, why they wait (search, one system) | mode `read` |
-| `helloid_list_action_history`, `helloid_get_action_logging` | The history of the entitlement actions with their result (filters: search, results, operations, types, systems); the log messages of one action | mode `read` |
+| `helloid_list_action_history`, `helloid_get_action_logging` | The history of the entitlement actions with their result (filters: search, results, operations, types, systems; `lastBatches: 1` for only the latest run, where a batch ends after 3 minutes without actions; `group: true` for counts per system, operation and result); the log messages of one action | mode `read` |
 | `helloid_list_blocked`, `helloid_get_blocked_details` | The blocked entitlement actions per group (system, type, operation, threshold, count, processing); the persons and entitlements of one group | mode `read` |
-| `helloid_check_health` | One environment, or every logged-in one: blocked actions, orphaned entitlements, reference cleaner, latest snapshots, latest evaluation run, failed actions, and a list of problems | mode `read` |
+| `helloid_check_health` | One environment, or every logged-in one: blocked actions, orphaned entitlements, reference cleaner, latest snapshots, latest evaluation run, failed actions (a problem only when they failed in the latest batch), and a list of problems | mode `read` |
 | `helloid_plan_import` | Compares export files with the environment, as the userscript's "Overwrite all"; writes nothing; gives the overview and a plan ID | mode `plan` |
 | `helloid_apply_plan` | Runs a plan: writes to HelloID | mode `write` |
 | `helloid_plan_delete` | Reads one item and HelloID's checks before deleting it; deletes nothing; gives a plan ID | mode `write` + `allowDelete` |
@@ -47,6 +48,7 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_apply_enforcement` | Runs an enforcement plan: **starts an enforcement** (grants and revokes for real); needs `confirmEnvironment` | mode `write` + `allowEnforce` |
 | `helloid_plan_edit` | A partial change of one item (set, unset, list operations), planned with the import's planner; writes nothing; gives a plan ID for `helloid_apply_plan` | mode `plan` |
 | `helloid_plan_copy` | Items of one environment planned as an import into another, inside the server; writes nothing; gives a plan ID for `helloid_apply_plan` in the target | mode `read` (source) + `plan` (target); applying needs `write` |
+| `helloid_plan_rule_labels`, `helloid_apply_rule_labels` | Add, remove or rename labels on rules chosen by ID, name or label; the plan shows each rule's labels before and after and warns about a new label that only differs in case from an existing one; apply saves them right away (not as a draft), with progress per rule | plan: mode `plan`; apply: mode `write` |
 | `helloid_plan_publish_rule` | Reads a rule's draft and HelloID's summary of publishing it (persons and entitlements added and removed); gives a plan ID | mode `write` (`"revoke"`: + `allowRevokingRulePublish`) |
 | `helloid_apply_publish_rule` | Runs a publish plan: **publishes the rule's draft**; needs `confirmName` | mode `write` (`"revoke"`: + `allowRevokingRulePublish`) |
 | `helloid_clone_business_rule` | Copies a business rule in the same environment; returns the new ID and name | mode `write` |
@@ -211,9 +213,10 @@ The rest of the file:
 | `.api.key`, `.api.secret` | Optional: the key and secret of HelloID's public API, for Service Automation. Only sent to `baseUrl` (which must be https); never returned, logged or audited. Leave `api` out when you don't use it. |
 | `.login` | Optional: how the login starts. Leave it out to choose the identity provider on HelloID's sign-in page yourself. |
 | `.login.provider` | The identity provider to open directly, as named on the sign-in page (e.g. `"Microsoft"`, `"Local"`; case does not matter, the whole name). The server reads the public sign-in page (no cookies) and opens Chrome on that provider's link, so you skip the choice. `npm run cli -- providers <environment>` lists the names. When the name is not on the page, the login fails and names the ones that are. |
-| `.login.username` | A username to pass on (`username=<value>` added to the address Chrome opens: the provider's link, or the sign-in page when no provider is set), as HelloID's own sign-in page does with `?username=`. Whether the provider fills it in is up to the provider. |
+| `.login.username` | A username to pass on (`username=<value>` added to the address Chrome opens: the provider's link, or the sign-in page when no provider is set), as HelloID's own sign-in page does with `?username=`. Whether the provider fills it in is up to the provider. With `.login.password`: the account to log in with. |
+| `.login.password` | Optional, needs `.login.username`: the server logs in by itself with this account, over HTTP, without Chrome. Write it as `"%NAME%"` (exactly that: the value of environment variable `NAME`), so the password is not in the file; any other value is taken as it is. Only for accounts that log in with a username and password on HelloID's own form: `Local` (the default provider then) or an AD provider. Not for Microsoft accounts or accounts with MFA: leave `password` out for those and log in in Chrome. Every tool that needs the session logs in when there is none, and logs in again when the session has expired, so no one has to call `helloid_login` (needed for a server that runs without a user). The password is never shown to Claude, logged, audited or put in an error. |
 
-`config.example.json` has `"login": { "provider": "Microsoft", "username": "someone@example.com" }` as an example: change both to your own, or remove `login`.
+`config.example.json` has `"login": { "provider": "Local", "username": "someone", "password": "%HELLOID_TRAINING_PASSWORD%" }` as an example: change it to your own account and set the variable (`setx HELLOID_TRAINING_PASSWORD "..."`, then start a new terminal for the server), use `{ "provider": "Microsoft", "username": "someone@example.com" }` for a Microsoft account, or remove `login`.
 
 `%VAR%` in the paths is replaced by the environment variable. The server refuses to start on an invalid config and says which field is wrong. Unknown keys are refused everywhere, also comments such as `"_note"`, and the message names the key (e.g. `environments.training: unknown key "environments.training.allowDelte"`). To check your file without starting the server (it prints no values):
 
@@ -238,6 +241,12 @@ npm start
 ```
 
 It logs to the console (stderr) and keeps running. Stop it with Ctrl+C; it closes its Chrome and forgets the sessions.
+
+Commands you can type in its console (then Enter):
+
+- `reload`: reads config.json again. Modes, flags, environments, API keys, `audit`, `console`, `safety` and the bearer token take effect at once, also for Claude sessions that are open; the console lists what changed (names only, never values). An environment that is removed or gets another `baseUrl` loses its login; the others keep theirs. `server` and `chrome.executablePath` / `chrome.profileDir` need a restart (it says so). A file with an error changes nothing: the server keeps the settings it had and shows the error.
+- `status`: the environments, their mode, whether each is logged in, and the open MCP sessions.
+- `help`: the commands.
 
 While you work on the code, `npm run dev` runs it from the sources and restarts on changes in `src/`. A restart closes the server's Chrome and forgets the sessions, so log in again afterwards.
 
@@ -328,7 +337,7 @@ npm run cli -- browser close      # close Chrome; the server keeps its sessions
 
 You can close Chrome whenever you like: the server keeps working from its in-memory sessions. `browser show` starts Chrome again with the server's cookies and a tab per logged-in environment.
 
-The token is renewed automatically while the HelloID login lasts. When the login has expired, tools say so ("call helloid_login"); log in again.
+The token is renewed automatically while the HelloID login lasts. When the login has expired, tools say so ("call helloid_login"); log in again. With `login.password` the server logs in again by itself.
 
 ## MCP Inspector
 

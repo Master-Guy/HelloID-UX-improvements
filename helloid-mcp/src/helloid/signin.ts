@@ -28,7 +28,7 @@ export function decodeEntities(text: string): string {
 }
 
 /** The attributes of a start tag's inside (names lower case, values decoded). */
-function parseAttributes(text: string): Map<string, string> {
+export function parseAttributes(text: string): Map<string, string> {
   const attributes = new Map<string, string>();
   const pattern = /([^\s=/>"']+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
   for (const match of text.matchAll(pattern)) {

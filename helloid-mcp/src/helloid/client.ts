@@ -123,18 +123,34 @@ export class HelloIdClient {
   private readonly now: () => number;
   private renewing: Promise<void> | undefined;
   private finding: Promise<void> | undefined;
+  private readonly relogin: (() => Promise<unknown>) | undefined;
 
   constructor(
     environment: string,
     config: EnvironmentConfig,
     session: EnvironmentSession,
-    options: { fetch?: FetchLike; now?: () => number } = {},
+    options: { fetch?: FetchLike; now?: () => number; relogin?: () => Promise<unknown> } = {},
   ) {
     this.environment = environment;
     this.config = config;
     this.session = session;
     this.fetch = options.fetch ?? fetch;
     this.now = options.now ?? Date.now;
+    this.relogin = options.relogin;
+  }
+
+  /** With login.password: the server logs in by itself, without helloid_login. */
+  get logsInByItself(): boolean {
+    return this.relogin !== undefined && this.config.login?.password !== undefined;
+  }
+
+  /**
+   * With login.password: logs in when there is no session (never logged in, logged out or
+   * expired). Without it nothing happens: the tool says the user must call helloid_login.
+   */
+  async ensureSession(): Promise<void> {
+    if (this.session.state === 'logged-in' || !this.logsInByItself) return;
+    await this.relogin!();
   }
 
   /** A request to the portal with the session's cookies; its Set-Cookie headers update them. */
@@ -155,7 +171,8 @@ export class HelloIdClient {
 
   /**
    * Gets a new token with the session's cookies. When the portal does not answer 200 with a token,
-   * the session is expired and SessionExpiredError is thrown. Concurrent callers share one renewal.
+   * the session is expired: with login.password the server logs in again, else
+   * SessionExpiredError is thrown. Concurrent callers share one renewal.
    */
   renewToken(): Promise<void> {
     this.renewing ??= (async () => {
@@ -163,6 +180,10 @@ export class HelloIdClient {
         const result = await requestToken(this.config.baseUrl, this.session.jar, { fetch: this.fetch, now: this.now });
         if (result.status !== 200 || !result.token) {
           this.session.expire();
+          if (this.logsInByItself) {
+            await this.relogin!();
+            return;
+          }
           throw new SessionExpiredError(this.environment, result.status);
         }
         this.session.setToken(result.token);
@@ -192,6 +213,7 @@ export class HelloIdClient {
    * Throws NoGatewayError when the environment has none. Concurrent callers share one lookup.
    */
   async ensureGateway(): Promise<void> {
+    await this.ensureSession();
     this.assertLoggedIn();
     if (this.session.gateway) return;
     this.finding ??= (async () => {

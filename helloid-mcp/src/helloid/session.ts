@@ -291,6 +291,12 @@ export class SessionStore {
     return session;
   }
 
+  /** Forgets the session of an environment (its login), e.g. when its baseUrl changed. */
+  remove(environment: string): void {
+    this.sessions.get(environment)?.forget();
+    this.sessions.delete(environment);
+  }
+
   /** The session if one was ever created, without creating it. */
   peek(environment: string): EnvironmentSession | undefined {
     return this.sessions.get(environment);

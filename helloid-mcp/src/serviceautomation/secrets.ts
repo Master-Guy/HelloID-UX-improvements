@@ -21,14 +21,17 @@ const isSecretInput = (parent: Any, key: string) =>
   (key === 'predefinedValue' && typeof parent?.key === 'string' && SECRET_NAME.test(parent.key)) ||
   (key === 'defaultValue' && (parent?.type === 'password' || parent?.templateOptions?.type === 'password'));
 
-/** A name that says it is a secret ($password, -Token, "apiKey"), then = or : or a space, and a quoted text. */
+/**
+ * A name that says it is a secret ($password, -Token, "apiKey"), then = or : or a space, and a quoted text, all on one
+ * line: spaces and tabs only, so a name at the end of one line never takes a text on the next.
+ */
 const ASSIGNMENT = new RegExp(
   '((?:\\$(?:\\w+:)?|[-."\'])?\\b[\\w-]*(?:secret|passw|pwd|token|api[-_]?key|private[-_]?key|credential)[\\w-]*["\']?' +
-    '(?:\\s*[=:]\\s*|\\s+)(?:\\[[\\w.]+\\]\\s*)?(?:ConvertTo-SecureString\\s+(?:-String\\s+)?)?)' +
+    '(?:[ \\t]*[=:][ \\t]*|[ \\t]+)(?:\\[[\\w.]+\\][ \\t]*)?(?:ConvertTo-SecureString[ \\t]+(?:-String[ \\t]+)?)?)' +
     '(?:"((?:[^"\\r\\n\\x60]|\\x60.|"")*)"|\'((?:[^\'\\r\\n]|\'\')*)\')',
   'gi',
 );
-const SECURE_STRING = /(ConvertTo-SecureString\s+(?:-String\s+)?)(?:"([^"\r\n]*)"|'([^'\r\n]*)')/gi;
+const SECURE_STRING = /(ConvertTo-SecureString[ \t]+(?:-String[ \t]+)?)(?:"([^"\r\n]*)"|'([^'\r\n]*)')/gi;
 const AUTHORIZATION = /((?:Basic|Bearer)\s+)([A-Za-z0-9+/=_.-]{16,}|\*{3})/g;
 
 interface Literal {
@@ -41,8 +44,13 @@ interface Literal {
   authorization: boolean;
 }
 
-/** Texts that are no secret: empty, only a variable, or a placeholder of HelloID. */
-const isPlain = (text: string) => text.trim() === '' || /^\$[\w:.()[\]{}$]+$/.test(text) || /^\{\{.*\}\}$/.test(text);
+/** A URL with no user or password in it (https://user:pass@host) and no secret in its query (?api_key=, &sig=). */
+const isPlainUrl = (text: string) =>
+  /^https?:\/\/[^\s@]*$/i.test(text) && !/[?&#;][\w-]*(?:secret|passw|pwd|token|key|sig|signature|code|credential)[\w-]*=/i.test(text);
+
+/** Texts that are no secret: empty, only a variable, a placeholder of HelloID, or a URL without credentials. */
+const isPlain = (text: string) =>
+  text.trim() === '' || /^\$[\w:.()[\]{}$]+$/.test(text) || /^\{\{.*\}\}$/.test(text) || isPlainUrl(text);
 
 /** The secret literals of a script. */
 function literals(script: string): Literal[] {
