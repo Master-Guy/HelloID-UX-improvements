@@ -96,7 +96,8 @@ export const listIdentityProviders = defineTool({
   description:
     'Lists the identity providers on the sign-in page of an environment (the page is public: no login needed), with ' +
     'the name to use as login.provider in config.json, and which provider is configured and whether the page has it. ' +
-    'With login.provider set, helloid_login opens that provider directly. Changes nothing. Works in every mode.',
+    'With login.provider (or login.providerGuid, the IDP GUID) set, helloid_login opens that provider directly; login.providerGuid ' +
+    'also works when the sign-in page has no links. Changes nothing. Works in every mode.',
   access: 'none',
   environment: true,
   input: {},
@@ -107,6 +108,7 @@ export const listIdentityProviders = defineTool({
         z.object({
           name: z.string().describe('The name on the sign-in page (login.provider matches it case-insensitively)'),
           path: z.string().describe('The link of the provider, relative to the portal'),
+          guid: z.string().optional().describe('The IDP GUID, when the page names it (a portal with one automatic-redirect provider)'),
         }),
       )
       .describe('The identity providers in the order of the sign-in page'),

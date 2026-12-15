@@ -154,7 +154,10 @@ export class HelloIdClient {
   }
 
   /** A request to the portal with the session's cookies; its Set-Cookie headers update them. */
-  async portal(path: string, init: { method?: string; headers?: Record<string, string>; signal?: AbortSignal } = {}) {
+  async portal(
+    path: string,
+    init: { method?: string; headers?: Record<string, string>; body?: string | FormData | URLSearchParams; signal?: AbortSignal } = {},
+  ) {
     const url = this.config.baseUrl + path;
     const headers: Record<string, string> = { Accept: ACCEPT, ...init.headers };
     const cookie = this.session.jar.headerFor(url);
@@ -163,6 +166,7 @@ export class HelloIdClient {
       method: init.method ?? 'GET',
       headers,
       redirect: 'manual',
+      ...(init.body !== undefined ? { body: init.body } : {}),
       signal: init.signal,
     });
     this.session.jar.applySetCookie(url, response.headers.getSetCookie());

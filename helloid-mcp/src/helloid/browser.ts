@@ -14,6 +14,7 @@ import {
   fetchIdentityProviders,
   findIdentityProvider,
   type IdentityProvider,
+  providerGuidPath,
   providerUrl,
   withUsername,
 } from './signin.ts';
@@ -137,15 +138,19 @@ export class BrowserService {
 
   /**
    * The address the login opens: without login settings the portal (it shows the sign-in page);
-   * with login.provider that provider's link from the sign-in page, so the choice is skipped; with
+   * with login.providerGuid that provider's redirect link, or with login.provider its link from the
+   * sign-in page, so the choice is skipped; with
    * login.username that address (or the sign-in page) with username=<value>, as HelloID's own
    * sign-in page passes it on to the provider.
    */
   async loginUrl(environment: string, signal?: AbortSignal): Promise<string> {
     const config = this.environmentConfig(environment);
-    const { provider: providerName, username } = config.login ?? {};
+    const { provider: providerName, providerGuid, username } = config.login ?? {};
     let url = `${config.baseUrl}/`;
-    if (providerName !== undefined) {
+    if (providerGuid !== undefined) {
+      // The GUID names the provider: the sign-in page (which may have no links) is not read
+      url = new URL(providerGuidPath(providerGuid), `${config.baseUrl}/`).href;
+    } else if (providerName !== undefined) {
       const providers = await this.identityProviders(environment, { signal });
       const provider = findIdentityProvider(providers, providerName);
       if (!provider) {
@@ -294,11 +299,15 @@ export class BrowserService {
     const { sessions, logger } = this.options;
     const now = this.options.now ?? Date.now;
     const config = this.environmentConfig(environment);
-    const { username, password, provider: providerName = 'Local' } = config.login!;
+    const { username, password, provider: providerName = 'Local', providerGuid } = config.login!;
     const session = sessions.get(environment, config.baseUrl);
     const host = new URL(config.baseUrl).hostname;
-    const providers = await this.identityProviders(environment, options);
-    const provider = findIdentityProvider(providers, providerName);
+    // With login.providerGuid the sign-in page is not read: the redirect leads to the provider's form
+    const providers = providerGuid !== undefined ? [] : await this.identityProviders(environment, options);
+    const provider: IdentityProvider | undefined =
+      providerGuid !== undefined
+        ? { name: `provider ${providerGuid}`, path: providerGuidPath(providerGuid), guid: providerGuid }
+        : findIdentityProvider(providers, providerName);
     if (!provider) {
       throw new Error(
         `The login to '${environment}' with login.password needs the identity provider '${providerName}' ` +

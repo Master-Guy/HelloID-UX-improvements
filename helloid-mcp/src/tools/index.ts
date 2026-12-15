@@ -5,6 +5,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AppContext } from './context.ts';
 import { actionChangeTools } from './action-changes.ts';
 import { actionTools } from './actions.ts';
+import { certificateTools } from './certificates.ts';
 import { compareTools } from './compare.ts';
 import { editTools } from './edit.ts';
 import { register, type ToolGroup } from './helpers.ts';
@@ -48,6 +49,7 @@ export const TOOL_GROUPS: ReadonlyArray<ToolGroup> = [
   dryRunTools,
   serviceAutomationTools,
   serviceAutomationDeleteTools,
+  certificateTools,
 ];
 
 /** Registers every tool of every group on an MCP server. */

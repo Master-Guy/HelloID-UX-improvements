@@ -13,6 +13,14 @@ export const PORTAL = {
   start: '/',
   /** The sign-in page with the identity providers (public). */
   signIn: '/Authentication/SignIn?ReturnUrl=%2F',
+  /** The Certificates import form: GET gives the anti-forgery token, POST imports. */
+  certificateImport: '/admin/certificates/import',
+  /** True when no certificate has the name (query Name). */
+  certificateName: '/admin/certificates/validatename',
+  /** Converts an uploaded PFX (multipart: files, password, token) to the X.509 text the form takes. */
+  certificateUpload: '/Admin/Certificates/UploadCertificate',
+  /** The certificates: {data: [{CertificateGUID, Name}], total}. */
+  certificateList: '/admin/Certificates/GetAll',
 } as const;
 
 /** A path segment of an ID (encoded). */

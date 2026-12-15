@@ -12,6 +12,8 @@ export interface IdentityProvider {
   name: string;
   /** The link as on the page, relative to the portal (with its returnUrl). */
   path: string;
+  /** The identity provider's GUID, when the page names it (only the automatic-redirect page does). */
+  guid?: string;
 }
 
 const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
@@ -53,6 +55,26 @@ export function parseIdentityProviders(html: string): IdentityProvider[] {
     providers.push({ name, path });
   }
   return providers;
+}
+
+/** The path that starts the sign-in with the identity provider with this GUID (what the predirect page submits). */
+export function providerGuidPath(guid: string): string {
+  return `/authentication/redirect?InIDPGUID=${encodeURIComponent(guid.trim())}&returnUrl=%2F`;
+}
+
+/**
+ * A portal with one default identity provider has no links on its sign-in page: the page
+ * (/authentication/predirect) submits a hidden form with the provider's GUID (InIDPGUID) by itself.
+ * Returns that provider, or undefined when the page has no such form.
+ */
+export function parsePredirectProvider(html: string): IdentityProvider | undefined {
+  for (const match of html.matchAll(/<input\b([^>]*)>/gi)) {
+    const attributes = parseAttributes(match[1]!);
+    if (attributes.get('name') !== 'InIDPGUID') continue;
+    const guid = attributes.get('value')?.trim();
+    if (guid) return { name: `Default (automatic redirect, ${guid})`, path: providerGuidPath(guid), guid };
+  }
+  return undefined;
 }
 
 /** The provider with this name: case-insensitive after trimming, the whole name. */
@@ -97,6 +119,10 @@ export async function fetchIdentityProviders(
     throw new Error(`the sign-in page (${url}) answered ${response.status}`);
   }
   const providers = parseIdentityProviders(html);
+  if (providers.length === 0) {
+    const predirect = parsePredirectProvider(html);
+    if (predirect) return [predirect];
+  }
   if (providers.length === 0) throw new Error(`no identity providers (sign-in links) found on the sign-in page (${response.url || url})`);
   return providers;
 }

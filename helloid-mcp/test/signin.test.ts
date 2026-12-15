@@ -6,6 +6,7 @@ import {
   fetchIdentityProviders,
   findIdentityProvider,
   parseIdentityProviders,
+  parsePredirectProvider,
   providerUrl,
   withUsername,
 } from '../src/helloid/signin.ts';
@@ -71,6 +72,25 @@ describe('sign-in page', () => {
     const headers = new Headers(calls[0]!.init?.headers);
     assert.equal(headers.get('cookie'), null);
     assert.equal(headers.get('authorization'), null);
+  });
+
+  it('finds the default provider on an automatic-redirect (predirect) page', async () => {
+    const html =
+      '<form action="/authentication/redirect?returnUrl=%2F" id="form-predirect" method="get">' +
+      '<input data-val="true" id="InIDPGUID" name="InIDPGUID" type="hidden" value="c3619192-a004-4eaf-ab22-2976663adb4f" />' +
+      '<input id="returnUrl" name="returnUrl" type="hidden" value="/" /></form>';
+    const providers = parseIdentityProviders(html);
+    assert.deepEqual(providers, []);
+    assert.deepEqual(parsePredirectProvider(html), {
+      name: 'Default (automatic redirect, c3619192-a004-4eaf-ab22-2976663adb4f)',
+      path: '/authentication/redirect?InIDPGUID=c3619192-a004-4eaf-ab22-2976663adb4f&returnUrl=%2F',
+      guid: 'c3619192-a004-4eaf-ab22-2976663adb4f',
+    });
+    const fetched = await fetchIdentityProviders('https://portal.example.test', {
+      fetch: (async () => new Response(html, { status: 200 })) as unknown as FetchLike,
+    });
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0]!.guid, 'c3619192-a004-4eaf-ab22-2976663adb4f');
   });
 
   it('fails on an error status or a page without providers', async () => {

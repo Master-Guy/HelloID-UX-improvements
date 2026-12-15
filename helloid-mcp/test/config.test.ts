@@ -36,7 +36,12 @@ describe('config', () => {
     assert.equal(config.audit.dir, 'C:\\Users\\someone\\AppData\\Local\\helloid-mcp\\audit');
     assert.equal(config.environments.training?.gatewayUrl, null);
     assert.equal(config.environments.training?.allowExportSecrets, false);
-    assert.deepEqual(config.environments.training?.login, { provider: 'Local', username: 'someone', password: 'example-password' });
+    assert.deepEqual(config.environments.training?.login, {
+      provider: 'Local',
+      providerGuid: '00000000-0000-0000-0000-000000000000',
+      username: 'someone',
+      password: 'example-password',
+    });
   });
 
   it('fills in the defaults', () => {

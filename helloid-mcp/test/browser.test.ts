@@ -226,6 +226,18 @@ describe('login settings: identity provider and username', () => {
     assert.ok(pageRequests.every((r) => r.headers.cookie === undefined && r.headers.authorization === undefined));
   });
 
+  it('opens the provider of login.providerGuid directly, without reading the sign-in page', async () => {
+    const guid = '4fe1fdfa-ba55-4458-b776-efb13fdc0f34';
+    const { chrome, browser } = setupLogin({ provider: 'Contoso', providerGuid: guid, username: 'someone@fake.example.test' });
+    const before = signInRequests().length;
+    await browser.login('training');
+    assert.equal(
+      chrome.calls[1],
+      `openTab training ${fake.portalUrl}/authentication/redirect?InIDPGUID=${guid}&returnUrl=%2F&username=someone%40fake.example.test`,
+    );
+    assert.equal(signInRequests().length, before);
+  });
+
   it('adds the username to the provider link', async () => {
     const { chrome, browser } = setupLogin({ provider: 'AD - FAKE.LOCAL', username: 'someone@fake.example.test' });
     await browser.login('training');
