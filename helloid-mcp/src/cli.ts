@@ -51,6 +51,7 @@ interface EnvironmentRow {
   allowEvaluate: boolean;
   allowDelete: boolean;
   allowRevokingRuleDelete: boolean;
+  allowBulkDelete?: boolean;
   allowRevokingRulePublish?: boolean;
   allowRetryActions?: boolean;
   allowApproveBlocked?: boolean;
@@ -69,6 +70,7 @@ export function formatStatus(structured: { readOnly?: boolean; chromeOpen?: bool
       e.allowEvaluate ? 'evaluate' : '',
       e.allowDelete ? 'delete' : '',
       e.allowRevokingRuleDelete ? 'revoke' : '',
+      e.allowBulkDelete ? 'bulk-delete' : '',
       e.allowRevokingRulePublish ? 'revoke-publish' : '',
       e.allowRetryActions ? 'retry' : '',
       e.allowApproveBlocked ? 'approve' : '',

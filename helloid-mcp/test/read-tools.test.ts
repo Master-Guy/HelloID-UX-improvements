@@ -373,14 +373,14 @@ describe('evaluation runs, reports and logging', () => {
   it('lists runs, gets a report in pages and the logging of a run', async () => {
     const runs = await callOk(client, 'helloid_list_evaluation_runs', { environment: 'training', limit: 1 });
     assert.deepEqual([runs.total, runs.items.length, runs.items[0].id, runs.items[0].enforce], [2, 1, IDS.run2, false]);
-    assert.equal(requests('/service/rule-evaluation/api/evaluation/runs')[0]?.query.get('take'), '1');
+    assert.equal(requests('/service/rule-enforcement/api/enforcement-run/runs')[0]?.query.get('take'), '1');
 
     const report = await callOk(client, 'helloid_get_evaluation_report', { environment: 'training', runId: IDS.run2, offset: 1, limit: 1 });
     assert.equal(report.total, 3);
     assert.deepEqual(report.items, [{
       personId: IDS.bram, personName: 'Bram Sample (E002)', systemId: IDS.alpha, systemName: 'Alpha Directory',
       entitlementType: 'Permission', entitlementName: 'Group Sales', permissionDefinitionDisplayName: 'Groups',
-      operation: 2, actionState: 2, origins: [0],
+      operation: 2, operationLabel: 'Update', actionState: 2, origins: [0], originLabels: [null],
     }]);
 
     const logging = await callOk(client, 'helloid_get_evaluation_logging', { environment: 'training', runId: IDS.run2 });

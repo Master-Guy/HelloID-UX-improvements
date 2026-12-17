@@ -91,17 +91,17 @@ export const GATEWAY = {
   /** Query take, skip, person (optional). */
   granted: '/service/rule-enforcement/api/enforcedstate/granted',
   // Evaluation
-  /** Query take. */
-  evaluationRuns: '/service/rule-evaluation/api/evaluation/runs',
+  /** Query skip, take (HelloID's enforcement runs list; a run has executeActions, createResources, endDateUtc null while busy). */
+  evaluationRuns: '/service/rule-enforcement/api/enforcement-run/runs',
   /** Query take, skip. */
-  evaluationReport: (runId: string) => `/service/rule-enforcement/api/evaluation-report/${id(runId)}`,
+  evaluationReport: (runId: string) => `/service/rule-enforcement/api/enforcement-run-report/${id(runId)}`,
   /** Query take, origins (repeated), logLevels (repeated). */
   evaluationLogging: (runId: string) => `/service/rule-evaluation/api/evaluation/${id(runId)}/logging`,
   /**
-   * POST, no body; query enforce. Answers the run ID as a JSON string. enforce=true only from
-   * helloid_apply_enforcement (allowEnforce); every other caller sends enforce=false.
+   * POST, no body; query executeActions and createResources (both false: evaluate only, as HelloID's Evaluate button sends). Answers the run ID as a JSON string. true only from
+   * helloid_apply_enforcement (allowEnforce); every other caller sends false.
    */
-  evaluationStart: '/service/rule-evaluation/api/evaluation/start',
+  evaluationStart: '/service/rule-enforcement/api/enforcement-run/start',
   /** POST the rule as JSON; query skip, take, calculateTotalRowCount. Answers a server-sent event stream. */
   evaluateRulePersons: '/service/rule-evaluation/api/evaluation/evaluate/rule/persons',
   /** The persons of a rule in the last evaluation (display names); query skip, take. */
@@ -181,6 +181,19 @@ export const RULE_PATHS = {
   publish: (ruleId: string) => `/service/rules/api/rules/publish/${id(ruleId)}`,
   /** PUT {}: copies a rule; answers the new rule's ID (a string, or an object with ruleId or id). Not in a recording. */
   copy: (ruleId: string) => `/service/rules/api/rules/copy/${id(ruleId)}`,
+  // HelloID's bulk publish (recorded: BulkPublishRules.har, 5 rules in 0.3 s)
+  /**
+   * POST { search: "", published: false, draft: true, includeRuleIds: true, ruleIds } answers
+   * [{ ruleId, changeId }]: the change ID of each rule's draft, in one request.
+   */
+  forSelection: '/service/rules/api/rules/for-selection',
+  /** POST [ruleIds] answers HelloID's totals: ruleCount, ruleWithModifiedConditionsCount, ruleWithAddedEntitlementsCount, ... and affectedSystems. */
+  bulkPublishSummary: '/service/rules/api/rules/bulk-publish/summary',
+  /**
+   * PUT { rules: { <ruleId>: <changeId> }, unmanageRemovedEntitlements } answers { successCount, alreadyPublishedCount,
+   * nonExistingCount, invalidRules: { <ruleId>: reason }, rulesWithMismatchedChangeId: {...}, failedRuleIds: [] }.
+   */
+  bulkPublish: '/service/rules/api/rules/bulk-publish',
 } as const;
 
 // The paths of the dry runs and previews of target system scripts (helloid_list_dryrun_persons,

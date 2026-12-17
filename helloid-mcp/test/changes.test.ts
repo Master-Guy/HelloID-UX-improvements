@@ -455,6 +455,152 @@ describe('helloid_plan_edit', () => {
 
 // ---------------------------------------------------------------------------------------------
 
+describe('helloid_plan_bulk_edit', () => {
+  const bulk = (more: Record<string, unknown>) => ok('helloid_plan_bulk_edit', env(more));
+  const bulkRefused = (more: Record<string, unknown>, pattern: RegExp) => refused('helloid_plan_bulk_edit', env(more), pattern);
+  const description = (text: string) => ({ set: [{ path: 'rule.description', value: text }] });
+
+  it('a filter: every rule whose name contains the text, planned as one plan and applied together', async () => {
+    const planned = await bulk({ kind: 'businessRule', filter: { nameContains: 'alpha' }, changes: description('Bulk') });
+    assert.deepEqual(planned.items.map((i: any) => i.name).sort(), ['Employees get Alpha', 'Sales get Alpha']);
+    assert.match(planned.planId, /^[0-9a-f-]{36}$/, planned.overview);
+    assert.deepEqual(writes(fakeA.state.gatewayRequests), [], 'planning writes nothing');
+    const applied = await applyPlan(planned.planId);
+    assert.equal(applied.failed, 0, applied.overview);
+    assert.equal(dataA.rules[IDS.r1].description, 'Bulk');
+    assert.equal(dataA.rules[IDS.r2].description, 'Bulk');
+    assert.equal(dataA.rules[IDS.r3].description ?? '', '', 'a rule that does not match is left alone');
+  });
+
+  it('an explicit list: by id and by name, each with the shared changes or its own', async () => {
+    const planned = await bulk({
+      kind: 'businessRule',
+      items: [{ id: IDS.r1 }, { name: 'Sales get Alpha', changes: description('Own') }],
+      changes: description('Shared'),
+    });
+    const byName = Object.fromEntries(planned.items.map((i: any) => [i.name, i.changes[0].after]));
+    assert.deepEqual(byName, { 'Employees get Alpha': '"Shared"', 'Sales get Alpha': '"Own"' });
+  });
+
+  it('all or nothing: every problem of every item is reported, and no plan is made', async () => {
+    const text = await bulkRefused(
+      {
+        kind: 'businessRule',
+        items: [{ id: IDS.r1 }, { name: 'There is no such rule' }, { id: IDS.r2, changes: { set: [{ path: 'rule.nowhere.deeper', value: 1 }] } }, { name: 'Empty rule', changes: {} }],
+        changes: description('x'),
+      },
+      /Nothing is planned: 3 problem\(s\)/,
+    );
+    assert.match(text, /There is no such rule/);
+    assert.match(text, /nowhere/);
+    assert.match(text, /no changes/);
+    assert.deepEqual(writes(fakeA.state.gatewayRequests), []);
+  });
+
+  it('refuses a filter that selects nothing, everything, or has no changes; and the same item twice', async () => {
+    await bulkRefused({ kind: 'businessRule', filter: { nameContains: 'zzz' }, changes: description('x') }, /No business rule matches/);
+    await bulkRefused({ kind: 'businessRule', filter: {}, changes: description('x') }, /nameContains or nameRegex/);
+    await bulkRefused({ kind: 'businessRule', filter: { nameContains: 'alpha' } }, /needs changes/);
+    await bulkRefused({ kind: 'businessRule', filter: { nameRegex: '(' }, changes: description('x') }, /not a valid regular expression/);
+    await bulkRefused({ kind: 'businessRule', items: [{ id: IDS.r1 }, { name: 'Employees get Alpha' }], changes: description('x') }, /selected more than once/);
+    await bulkRefused({ kind: 'businessRule', items: [{ id: IDS.r1 }], filter: { nameContains: 'a' }, changes: description('x') }, /items or filter, not both/);
+    await bulkRefused({ items: [{ id: IDS.r1 }], changes: description('x') }, /no kind/);
+    await bulkRefused({ kind: 'personLifecycle', items: [{ name: 'x' }], changes: description('x') }, /settings page/);
+  });
+
+  it('works for target systems too, with the secrets kept', async () => {
+    dataA.rules[IDS.r2].entitlements = dataA.rules[IDS.r2].entitlements.filter((e: any) => e.type !== 'Permission');
+    const planned = await bulk({
+      kind: 'targetSystem',
+      items: [{ id: IDS.alpha }],
+      changes: { set: [{ path: 'configuration.scriptConfiguration.baseUrl', value: 'https://bulk.example.test' }] },
+    });
+    assert.ok(planned.planId, planned.overview);
+    const applied = await applyPlan(planned.planId);
+    assert.equal(applied.failed, 0, applied.overview);
+    const values = writes(fakeA.state.gatewayRequests).find((w) => w.includes('/script-configuration'))!;
+    assert.match(values, /bulk\.example\.test/);
+    assert.match(values, /"clientSecret":"alpha-client-secret-value"/);
+  });
+
+  it('is a read-only, non-destructive planning tool', async () => {
+    const { tools } = await client.listTools();
+    const tool = tools.find((t) => t.name === 'helloid_plan_bulk_edit')!;
+    assert.equal(tool.annotations?.readOnlyHint, true);
+    assert.equal(tool.annotations?.destructiveHint, false);
+  });
+});
+
+describe('detail "short" of bulk edit and apply', () => {
+  it('leaves out the changes and the details of finished entries, and still applies', async () => {
+    const args = { kind: 'businessRule', filter: { nameContains: 'alpha' }, changes: { set: [{ path: 'rule.description', value: 'Short' }] } };
+    const full = await ok('helloid_plan_bulk_edit', env(args));
+    const short = await ok('helloid_plan_bulk_edit', env({ ...args, detail: 'short' }));
+    assert.equal(short.items.length, full.items.length);
+    assert.ok(short.items.every((i: any) => i.changes.length === 0));
+    assert.ok(full.items.every((i: any) => i.changes.length > 0));
+    assert.ok(short.overview.length < full.overview.length);
+    const applied = await ok('helloid_apply_plan', env({ planId: short.planId, detail: 'short' }));
+    assert.equal(applied.failed, 0);
+    assert.equal(applied.done, full.items.length);
+    assert.ok(applied.entries.every((e: any) => e.details.length === 0 || e.status === 'note'));
+  });
+});
+
+describe('requests of a business rule plan and apply', () => {
+  // (path has no query string)
+  const countOf = (pattern: RegExp) => fakeA.state.gatewayRequests.filter((r) => r.method === 'GET' && pattern.test(r.path)).length;
+  const entitlementLists = /^\/service\/rules\/api\/entitlements$/;
+
+  it('reads the list of entitlements once to plan and once to apply, not once per read of the rule', async () => {
+    const planned = await ok('helloid_plan_edit', env({ kind: 'businessRule', id: IDS.r1, changes: { set: [{ path: 'rule.description', value: 'Fast' }] } }));
+    const forPlan = countOf(entitlementLists);
+    assert.ok(planned.planId, planned.overview);
+    fakeA.state.gatewayRequests = [];
+    const applied = await applyPlan(planned.planId);
+    assert.equal(applied.failed, 0, applied.overview);
+    const forApply = countOf(entitlementLists);
+    assert.ok(forPlan <= 1, `planning read the entitlements ${forPlan} times`);
+    assert.ok(forApply <= 1, `applying read the entitlements ${forApply} times`);
+  });
+});
+
+describe('runImport with stopOnFailure', () => {
+  const entry = (label: string, run: () => Promise<string[]>) => ({ group: 'g', label, status: 'todo', details: [], run }) as any;
+
+  it('starts nothing after the first failure, and does not count what did not run', async () => {
+    const { runImport } = await import('../src/planners/index.ts');
+    const ran: string[] = [];
+    const entries = [
+      entry('one', async () => (ran.push('one'), [])),
+      entry('two', async () => {
+        throw new Error('boom');
+      }),
+      entry('three', async () => (ran.push('three'), [])),
+    ];
+    const result = await runImport(entries, undefined, { stopOnFailure: true });
+    assert.deepEqual(ran, ['one']);
+    assert.equal(result.done, 1);
+    assert.equal(result.failed, 1);
+    assert.equal(entries[2].status, 'todo');
+    assert.match(entries[2].details[0], /not run/);
+    assert.match(result.finish, /Stopped at the first failure/);
+  });
+
+  it('without it a failure does not stop the others (as before)', async () => {
+    const { runImport } = await import('../src/planners/index.ts');
+    const entries = [
+      entry('one', async () => {
+        throw new Error('boom');
+      }),
+      entry('two', async () => []),
+    ];
+    const result = await runImport(entries);
+    assert.equal(result.done, 1);
+    assert.equal(result.failed, 1);
+  });
+});
+
 describe('helloid_clone_business_rule', () => {
   it('copies a rule, returns the new ID and name, and audits it', async () => {
     const cloned = await ok('helloid_clone_business_rule', env({ ruleId: IDS.r1 }));
@@ -622,5 +768,97 @@ describe('helloid_search_configuration', () => {
 
   it('refuses an invalid regular expression', async () => {
     await refused('helloid_search_configuration', { query: '(', regex: true }, /not a valid regular expression/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+
+describe('bulk publish and bulk read of business rules', () => {
+  const easy = { personCounts: { current: 0, added: 5, removed: 0 }, entitlementCounts: { current: 0, added: 1, removed: 0 }, addedEntitlements: ['Alpha - Account'], removedEntitlements: null };
+  const removing = { personCounts: { current: 0, added: 0, removed: 0 }, entitlementCounts: { current: 3, added: 0, removed: 1 }, addedEntitlements: [], removedEntitlements: ['Beta - Group Public'] };
+  let bulkBodies: any[];
+
+  /** HelloID's bulk publish routes on fake A, from the recorded flow. */
+  function installBulkRoutes() {
+    bulkBodies = [];
+    fakeA.route('POST', '/service/rules/api/rules/for-selection', (r) => {
+      const ids = (r.json as any).ruleIds as string[];
+      return { body: ids.filter((id) => dataA.rules[id]?.hasDraft).map((id) => ({ ruleId: id, changeId: dataA.rules[id].changeId })) };
+    });
+    fakeA.route('PUT', '/service/rules/api/rules/bulk-publish', (r) => {
+      const body = r.json as any;
+      bulkBodies.push(body);
+      for (const id of Object.keys(body.rules)) {
+        const rule = dataA.rules[id];
+        Object.assign(rule, { published: true, hasDraft: false, draft: null, changeId: 'published-x' });
+      }
+      return { body: { successCount: Object.keys(body.rules).length, alreadyPublishedCount: 0, nonExistingCount: 0, invalidRules: {}, rulesWithMismatchedChangeId: {}, failedRuleIds: [] } };
+    });
+  }
+  beforeEach(installBulkRoutes);
+
+  it('plans and publishes two drafts with one PUT, and changes nothing when planning', async () => {
+    prepareRule(IDS.r2, easy);
+    prepareRule(IDS.r3, easy, false);
+    const planned = await ok('helloid_plan_bulk_publish_rule', env({ ruleIds: [IDS.r2, IDS.r3] }));
+    assert.equal(planned.count, 2);
+    assert.equal(planned.removedEntitlementsChoice, null);
+    assert.equal(bulkBodies.length, 0, 'planning publishes nothing');
+    await refused('helloid_apply_bulk_publish_rule', env({ planId: planned.planId, confirmCount: 1 }), /confirmCount/);
+    const applied = await ok('helloid_apply_bulk_publish_rule', env({ planId: planned.planId, confirmCount: 2 }));
+    assert.equal(applied.published, 2);
+    assert.equal(bulkBodies.length, 1);
+    assert.deepEqual(bulkBodies[0], { rules: { [IDS.r2]: 'change-1', [IDS.r3]: 'change-1' }, unmanageRemovedEntitlements: true });
+    assert.equal(dataA.rules[IDS.r2].hasDraft, false);
+  });
+
+  it('is all or nothing: lists every problem, and makes no plan', async () => {
+    prepareRule(IDS.r2, easy);
+    const text = await refused('helloid_plan_bulk_publish_rule', env({ ruleIds: [IDS.r1, IDS.r2, 'ffffffff-0000-4000-8000-000000000000'] }), /2 problem/);
+    assert.match(text, /has no draft/);
+    assert.match(text, /no business rule with this ID/);
+  });
+
+  it('needs the choice once when a rule takes entitlements away; "unmanaged" is passed on', async () => {
+    prepareRule(IDS.r2, removing);
+    prepareRule(IDS.r3, easy, false);
+    await refused('helloid_plan_bulk_publish_rule', env({ ruleIds: [IDS.r2, IDS.r3] }), /removedEntitlements is required/);
+    const planned = await ok('helloid_plan_bulk_publish_rule', env({ ruleIds: [IDS.r2, IDS.r3], removedEntitlements: 'unmanaged' }));
+    assert.equal(planned.removedEntitlementsChoice, 'unmanaged');
+    await ok('helloid_apply_bulk_publish_rule', env({ planId: planned.planId, confirmCount: 2 }));
+    assert.equal(bulkBodies[0].unmanageRemovedEntitlements, true);
+  });
+
+  it('"revoke" needs allowRevokingRulePublish', async () => {
+    prepareRule(IDS.r2, removing);
+    await refused('helloid_plan_bulk_publish_rule', env({ ruleIds: [IDS.r2], removedEntitlements: 'revoke' }), /allowRevokingRulePublish/);
+  });
+
+  it('refuses the apply when a rule changed since the plan', async () => {
+    prepareRule(IDS.r2, easy);
+    const planned = await ok('helloid_plan_bulk_publish_rule', env({ ruleIds: [IDS.r2] }));
+    dataA.rules[IDS.r2].changeId = 'change-2';
+    const result = await callTool(client, 'helloid_apply_bulk_publish_rule', env({ planId: planned.planId, confirmCount: 1 }));
+    assert.equal(result.isError, true);
+    assert.equal(bulkBodies.length, 0);
+  });
+
+  it('selects drafts by name filter', async () => {
+    prepareRule(IDS.r2, easy);
+    const planned = await ok('helloid_plan_bulk_publish_rule', env({ filter: { nameContains: 'Sales' } }));
+    assert.equal(planned.count, 1);
+    assert.equal(planned.rules[0].ruleId, IDS.r2);
+  });
+
+  it('helloid_get_business_rules reads several, reports a missing one in its row, and has a short detail', async () => {
+    const full = await ok('helloid_get_business_rules', env({ ruleIds: [IDS.r1, 'ffffffff-0000-4000-8000-000000000000'] }));
+    assert.equal(full.count, 2);
+    assert.equal(full.found, 1);
+    assert.ok(full.rules[0].rule);
+    assert.equal(full.rules[1].found, false);
+    assert.match(full.rules[1].error, /no business rule/);
+    const short = await ok('helloid_get_business_rules', env({ ruleIds: [IDS.r1], detail: 'short' }));
+    assert.equal(short.rules[0].rule, null);
+    assert.ok(short.rules[0].name);
   });
 });

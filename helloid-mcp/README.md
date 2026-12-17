@@ -20,6 +20,7 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_list_target_systems`, `helloid_get_target_system` | Target systems, with their entitlement types (Account, Account Access, Permission); get = the userscript's export of the system (configuration, scripts, resources, agents, dependencies, used by, notifications, rules) plus the systems depending on it | mode `read` |
 | `helloid_list_source_systems`, `helloid_get_source_system` | Source systems (get = the userscript's export) | mode `read` |
 | `helloid_list_business_rules`, `helloid_get_business_rule` | Rules overview with their labels (filters `label`, `search`); one rule with conditions, entitlements and condition summary | mode `read` |
+| `helloid_get_business_rules` | Up to 50 rules by ID in one call (4 in parallel); a missing rule is reported in its row; `detail: "short"` gives name, state and counts only | mode `read` |
 | `helloid_list_rule_labels` | The labels ("Categories") of the business rules, with the number of rules and the first rule names; `search` | mode `read` |
 | `helloid_list_entitlements` | All entitlements rules can have | mode `read` |
 | `helloid_list_toxic_combinations`, `helloid_get_toxic_combination` | Toxic policies | mode `read` |
@@ -31,6 +32,7 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_export_everything` | The userscript's "Export everything" backup file | mode `read` |
 | `helloid_report_rules_without_entitlements`, `helloid_report_rules_without_persons`, `helloid_report_rules_for_entitlement`, `helloid_report_system_access`, `helloid_check_references` | Reports: combined reads (`helloid_check_references`: `group: true` for one row per problem; later pages reuse the first page's run) | mode `read` |
 | `helloid_evaluate_rule_persons` | The persons a stored or unsaved rule would match (HelloID's preview) | `allowEvaluate` |
+| `helloid_evaluate_rules_persons` | The same preview for up to 50 stored rules in one call (4 in parallel): the number of persons per rule, optionally the first names; a rule that fails is reported in its row | `allowEvaluate` |
 | `helloid_start_evaluation` | A full evaluation, always without enforcement; optionally waits and summarises the report | `allowEvaluate` |
 | `helloid_list_entitlement_actions` | The pending (open) entitlement actions: person, entitlement, operation, why they wait (search, one system) | mode `read` |
 | `helloid_list_action_history`, `helloid_get_action_logging` | The history of the entitlement actions with their result (filters: search, results, operations, types, systems; `lastBatches: 1` for only the latest run, where a batch ends after 3 minutes without actions; `group: true` for counts per system, operation and result); the log messages of one action | mode `read` |
@@ -40,6 +42,8 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_apply_plan` | Runs a plan: writes to HelloID | mode `write` |
 | `helloid_plan_delete` | Reads one item and HelloID's checks before deleting it; deletes nothing; gives a plan ID | mode `write` + `allowDelete` |
 | `helloid_apply_delete` | Runs a delete plan: **deletes for real**; needs `confirmName` | mode `write` + `allowDelete` |
+| `helloid_plan_bulk_delete` | Plans deleting up to 25 business rules (`ruleIds` or a name `filter`); all or nothing; `ruleEntitlements` once for the published ones | mode `write` + `allowDelete` + `allowBulkDelete` |
+| `helloid_apply_bulk_delete` | Runs it: **deletes for real**, one by one, stops at the first failure; needs `confirmNames` (all names, exactly) | mode `write` + `allowDelete` + `allowBulkDelete` |
 | `helloid_plan_retry_action` | Reads one failed (Error) action of the history and its log messages; retries nothing; gives a plan ID | mode `write` + `allowRetryActions` |
 | `helloid_apply_retry_action` | Runs a retry plan: **HelloID runs the action again** in the target system | mode `write` + `allowRetryActions` |
 | `helloid_plan_approve_blocked` | Reads one blocked group and all its actions; approves nothing; gives the count and a plan ID | mode `write` + `allowApproveBlocked` |
@@ -47,10 +51,13 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_plan_enforcement` | Runs an evaluation without enforcement and shows its report as what an enforcement would do; gives a plan ID | mode `write` + `allowEnforce` (+ `allowEvaluate`) |
 | `helloid_apply_enforcement` | Runs an enforcement plan: **starts an enforcement** (grants and revokes for real); needs `confirmEnvironment` | mode `write` + `allowEnforce` |
 | `helloid_plan_edit` | A partial change of one item (set, unset, list operations), planned with the import's planner; writes nothing; gives a plan ID for `helloid_apply_plan` | mode `plan` |
+| `helloid_plan_bulk_edit` | The same change for up to 25 items as one plan: an explicit `items` list, or `kind` + a name `filter` (`nameContains` / `nameRegex`). All or nothing: any item that cannot be changed makes no plan and every problem is listed. `helloid_apply_plan` stops at the first failure (no rollback: items done before it stay done) | mode `plan` |
 | `helloid_plan_copy` | Items of one environment planned as an import into another, inside the server; writes nothing; gives a plan ID for `helloid_apply_plan` in the target | mode `read` (source) + `plan` (target); applying needs `write` |
 | `helloid_plan_rule_labels`, `helloid_apply_rule_labels` | Add, remove or rename labels on rules chosen by ID, name or label; the plan shows each rule's labels before and after and warns about a new label that only differs in case from an existing one; apply saves them right away (not as a draft), with progress per rule | plan: mode `plan`; apply: mode `write` |
 | `helloid_plan_publish_rule` | Reads a rule's draft and HelloID's summary of publishing it (persons and entitlements added and removed); gives a plan ID | mode `write` (`"revoke"`: + `allowRevokingRulePublish`) |
 | `helloid_apply_publish_rule` | Runs a publish plan: **publishes the rule's draft**; needs `confirmName` | mode `write` (`"revoke"`: + `allowRevokingRulePublish`) |
+| `helloid_plan_bulk_publish_rule` | Plans publishing the drafts of up to 50 rules with HelloID's own bulk publish: `ruleIds` or a name `filter` (rules with a draft). All or nothing; `removedEntitlements` needed once when any rule takes entitlements away | mode `write` (`"revoke"`: + `allowRevokingRulePublish`) |
+| `helloid_apply_bulk_publish_rule` | Runs it: one bulk publish request, every rule read back; needs `confirmCount` | mode `write` |
 | `helloid_clone_business_rule` | Copies a business rule in the same environment; returns the new ID and name | mode `write` |
 | `helloid_list_certificates` | The certificates on HelloID's Certificates page (ID and name; never the certificates themselves) | mode `read`, needs a login |
 | `helloid_import_certificate` | Imports a certificate as HelloID's "Import certificate" form does: a PFX (`pfxBase64`, `password`) which HelloID converts to X.509, or X.509 PEM text (`pem`); refused when the name exists | mode `write`, needs a login |
@@ -194,9 +201,10 @@ The rest of the file:
 | `console.refusals` | A line for every refused call (mode, flags, safety checks), with the reason. Default `true`. |
 | `console.errors` | A line for every call that failed. Default `true`. |
 | `console.reads` | A line for every call that only reads or plans. Default `false`. |
+| `console.requests` | A line for every HelloID request of the plan, edit, copy, import and apply tools: method, path, status, duration, and how much of it was the session/token check. The same tools also send progress messages to the caller at the start and end of each request, and every 10 seconds while one is open (so a slow answer does not hit the caller's idle timeout when it resets that timeout on progress), and apply says which item it is on. Default `true`. |
 | `console.sessions` | A line when an MCP session starts or closes. Default `true`. |
 | `environments.<name>.audit.dir` | Optional: this environment's own audit log folder, instead of `audit.dir`. Calls without an environment (such as `helloid_list_environments`) stay in `audit.dir`. |
-| `environments.<name>.console` | Optional: `changes`, `refusals`, `errors` and `reads` for this environment's calls, over the general `console` settings (leave out what stays the same). |
+| `environments.<name>.console` | Optional: `changes`, `refusals`, `errors`, `reads` and `requests` for this environment's calls, over the general `console` settings (leave out what stays the same). |
 | `safety.readOnly` | `true` makes every environment `read`, whatever its own mode. `allowEvaluate` and `allowDryRun` still work (they need no mode): set them `false` to stop those. |
 | `environments.<name>` | One entry per HelloID environment. The name (letters, digits, `-`, `_`) is what you and Claude use in every tool call. |
 | `.baseUrl` | The portal, e.g. `https://customer.helloid.com` (host only, no path). |
@@ -205,6 +213,7 @@ The rest of the file:
 | `.allowEvaluate` | Rule evaluation and the persons preview (they change nothing). Default `true`. |
 | `.allowDelete` | The delete tools (Provisioning, and Service Automation with the area's `allowWrite` flag too); only with mode `write`. Default `false`. |
 | `.allowRevokingRuleDelete` | Deleting a published business rule with "revoke entitlements". Default `false`. |
+| `.allowBulkDelete` | The bulk delete tools (business rules only), besides `allowDelete`. Default `false`. |
 | `.allowRevokingRulePublish` | Publishing a business rule with `removedEntitlements: "revoke"` (entitlements taken away from persons that lose them). Default `false`. |
 | `.allowRetryActions` | Retrying failed entitlement actions; only with mode `write`. Default `false`. |
 | `.allowApproveBlocked` | Approving blocked entitlement actions; only with mode `write`. Default `false`. |
@@ -308,6 +317,8 @@ In Claude Code, the tools are called `mcp__helloid__<tool>`. Let the read tools 
       "mcp__helloid__helloid_apply_approve_blocked",
       "mcp__helloid__helloid_apply_enforcement",
       "mcp__helloid__helloid_apply_publish_rule",
+      "mcp__helloid__helloid_apply_bulk_publish_rule",
+      "mcp__helloid__helloid_apply_bulk_delete",
       "mcp__helloid__helloid_clone_business_rule",
       "mcp__helloid__helloid_dryrun_account_action",
       "mcp__helloid__helloid_dryrun_permission_action",

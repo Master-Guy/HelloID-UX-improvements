@@ -125,9 +125,9 @@ async function checkEnvironment(environment: ResolvedEnvironment, signal: AbortS
       }));
     }),
     run(async () => {
-      const r = rowsOf(await get(GATEWAY.evaluationRuns, { take: 1 }))[0];
+      const r = rowsOf(await get(GATEWAY.evaluationRuns, { skip: 0, take: 1 }))[0];
       return r
-        ? { id: str(r.id), startDateUtc: str(r.startDateUtc), endDateUtc: str(r.endDateUtc), state: num(r.state), enforce: bool(r.enforce), stageFailed: bool(r.stageFailed) }
+        ? { id: str(r.id), startDateUtc: str(r.startDateUtc), endDateUtc: str(r.endDateUtc), state: num(r.state), enforce: bool(r.executeActions ?? r.enforce), stageFailed: bool(r.stageFailed) }
         : null;
     }),
     run(async () => {

@@ -1,5 +1,6 @@
 /gitignored/*
 helloid-mcp/config.json
 helloid-mcp/node_modules/
+helloid-mcp/log/
 helloid-mcp/dist/
 .claude/settings.local.json

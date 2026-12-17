@@ -8,7 +8,7 @@ import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/proto
 import { z } from 'zod';
 import type { AuditChange, AuditResult } from '../audit.ts';
 import type { Area, EnvironmentConfig } from '../config.ts';
-import { type HelloIdClient, redactTokens } from '../helloid/client.ts';
+import { type HelloIdClient, redactTokens, type RequestTrace } from '../helloid/client.ts';
 import { Exporter, GatewayReader } from '../helloid/exports.ts';
 import type { EnvironmentSession } from '../helloid/session.ts';
 import { errorMessage } from '../log.ts';
@@ -150,9 +150,9 @@ export function exporterFor(call: ToolCall<unknown, true>, context: AppContext, 
 }
 
 /** The collectors for any environment (tools that work on several environments). */
-export function exporterForEnvironment(environment: ResolvedEnvironment, context: AppContext, signal: AbortSignal | undefined, memo = false): Exporter {
+export function exporterForEnvironment(environment: ResolvedEnvironment, context: AppContext, signal: AbortSignal | undefined, memo = false, trace?: RequestTrace): Exporter {
   const { client, config } = environment;
-  return new Exporter(new GatewayReader(client, { signal, memo }), {
+  return new Exporter(new GatewayReader(client, { signal, memo, ...(trace ? { trace } : {}) }), {
     exportedFrom: config.baseUrl,
     exportedBy: context.exportedBy,
     now: context.now,
@@ -222,6 +222,50 @@ function logCall(context: AppContext, tool: ToolDefinition<any, any, any>, envir
   const line = `${what} ${tool.name}${environment ? ` (${environment})` : ''} ${(ms / 1000).toFixed(1)}s: ${short(text, 300)}${items}`;
   if (result === 'ok') context.logger.info(line);
   else context.logger.warn(line);
+}
+
+/** While a HelloID request is open, a progress message this often (the caller's idle timeout counts from the last message). */
+export const REQUEST_HEARTBEAT_MS = 10_000;
+
+/**
+ * The timing of the HelloID requests of one tool call: a console line per request (config console.requests,
+ * also per environment) and progress messages to the caller, at the start and end of each request and
+ * every REQUEST_HEARTBEAT_MS while one is open, so a slow HelloID answer does not look like silence.
+ * `say` sends a progress message of its own (the apply tool: which item it runs). Never a secret: paths only.
+ */
+export function callTrace(
+  context: AppContext,
+  call: { progress(progress: number, message?: string): Promise<void>; environment?: { name: string } | undefined },
+  tool: string,
+  options: { heartbeatMs?: number; label?: string } = {},
+): { trace: RequestTrace; say: (message: string) => void } {
+  const environment = call.environment?.name ?? null;
+  // (a tool of several environments names them itself in the console line)
+  const shown = options.label ?? environment;
+  const own = environment !== null ? context.config.environments[environment]?.console : undefined;
+  const log = ({ ...context.config.console, ...own }).requests;
+  const heartbeatMs = options.heartbeatMs ?? REQUEST_HEARTBEAT_MS;
+  let counter = 0;
+  const say = (message: string) => {
+    counter += 1;
+    void call.progress(counter, message).catch(() => {});
+  };
+  const trace: RequestTrace = (method, rawPath) => {
+    const path = redactTokens(rawPath);
+    const started = Date.now();
+    say(`${method} ${path}`);
+    const timer = setInterval(() => say(`still waiting for HelloID (${Math.round((Date.now() - started) / 1000)} s): ${method} ${path}`), heartbeatMs);
+    timer.unref();
+    return (outcome, prepareMs) => {
+      clearInterval(timer);
+      const ms = Date.now() - started;
+      // (the session and token check before the request, when it took a noticeable time)
+      const prepare = prepareMs >= 50 ? ` (${prepareMs} ms of it for the session and token)` : '';
+      say(`${method} ${path}: ${outcome} in ${ms} ms${prepare}`);
+      if (log) context.logger.info(`REQUEST ${tool}${shown ? ` (${shown})` : ''} ${method} ${path} -> ${outcome} ${ms} ms${prepare}`);
+    };
+  };
+  return { trace, say };
 }
 
 /** Registers one tool on an MCP server, wrapped with the environment lookup, mode check and audit. */

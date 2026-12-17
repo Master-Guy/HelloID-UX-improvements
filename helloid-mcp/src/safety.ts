@@ -16,6 +16,7 @@ export class RefusedError extends Error {
  * - read / plan / write: the environment's mode must be at least this
  * - evaluate: allowEvaluate (whatever the mode)
  * - delete: mode write and allowDelete
+ * - bulkDelete: mode write, allowDelete and allowBulkDelete (deleting several items in one plan)
  * - retryActions: mode write and allowRetryActions (retrying failed entitlement actions)
  * - approveBlocked: mode write and allowApproveBlocked (approving blocked entitlement actions)
  * - enforce: mode write and allowEnforce (a full enforcement run)
@@ -23,11 +24,12 @@ export class RefusedError extends Error {
  *   dry-run tools run target system scripts with $actionContext.DryRun = $true; they refuse a script
  *   the DryRun check finds problems in.
  */
-export type Access = 'none' | 'read' | 'plan' | 'write' | 'evaluate' | 'delete' | 'retryActions' | 'approveBlocked' | 'enforce' | 'dryRun';
+export type Access = 'none' | 'read' | 'plan' | 'write' | 'evaluate' | 'delete' | 'bulkDelete' | 'retryActions' | 'approveBlocked' | 'enforce' | 'dryRun';
 
 /** The flag of config.json each write access of the entitlement actions needs (besides mode write). */
 const ACCESS_FLAGS = {
   delete: 'allowDelete',
+  bulkDelete: 'allowBulkDelete',
   retryActions: 'allowRetryActions',
   approveBlocked: 'allowApproveBlocked',
   enforce: 'allowEnforce',
@@ -66,11 +68,13 @@ export function refusalReason(config: Config, name: string, environment: Environ
         ? undefined
         : `Refused: environments.${name}.allowDryRun is false in config.json (a dry run runs the real target system script with DryRun on).`;
     case 'delete':
+    case 'bulkDelete':
     case 'retryActions':
     case 'approveBlocked':
     case 'enforce': {
       const flag = ACCESS_FLAGS[access];
-      return needMode('write') ?? (environment[flag] ? undefined : `Refused: environments.${name}.${flag} is false in config.json.`);
+      const missing = (access === 'bulkDelete' ? (['allowDelete', 'allowBulkDelete'] as const) : ([flag] as const)).find((f) => !environment[f]);
+      return needMode('write') ?? (missing ? `Refused: environments.${name}.${missing} is false in config.json.` : undefined);
     }
   }
 }

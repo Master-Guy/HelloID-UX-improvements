@@ -97,6 +97,7 @@ const environmentSchema = z.strictObject({
   allowEvaluate: z.boolean().default(true),
   allowDelete: z.boolean().default(false),
   allowRevokingRuleDelete: z.boolean().default(false),
+  allowBulkDelete: z.boolean().default(false),
   allowRevokingRulePublish: z.boolean().default(false),
   allowRetryActions: z.boolean().default(false),
   allowApproveBlocked: z.boolean().default(false),
@@ -119,7 +120,7 @@ const environmentSchema = z.strictObject({
   audit: z.strictObject({ dir: z.string().min(1) }).optional(),
   /** This environment's console settings, over those of console. */
   console: z
-    .strictObject({ changes: z.boolean(), refusals: z.boolean(), errors: z.boolean(), reads: z.boolean() })
+    .strictObject({ changes: z.boolean(), refusals: z.boolean(), errors: z.boolean(), reads: z.boolean(), requests: z.boolean() })
     .partial()
     .optional(),
 }).refine((environment) => !environment.api || environment.baseUrl.startsWith('https:'), { path: ['baseUrl'], message: 'must be https when api is set' });
@@ -161,10 +162,12 @@ const configSchema = z.strictObject({
       errors: z.boolean().default(true),
       /** Tool calls that only read or plan, with their summary. */
       reads: z.boolean().default(false),
+      /** Every HelloID request of the plan, edit, copy, import and apply tools, with its duration and status. */
+      requests: z.boolean().default(true),
       /** MCP sessions that start and close. */
       sessions: z.boolean().default(true),
     })
-    .default({ changes: true, refusals: true, errors: true, reads: false, sessions: true }),
+    .default({ changes: true, refusals: true, errors: true, reads: false, requests: true, sessions: true }),
   safety: z
     .strictObject({
       readOnly: z.boolean().default(false),

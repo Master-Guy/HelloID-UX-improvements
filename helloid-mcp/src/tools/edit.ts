@@ -5,6 +5,7 @@
 // - copy: items exported from one environment and planned as an import into another
 
 import { z } from 'zod';
+import { mapLimit, READ_CONCURRENCY } from '../concurrency.ts';
 import { applyChanges, type ChangeDetail, type Changes } from '../changes/edit.ts';
 import { isText, preview, textDiff } from '../changes/diff.ts';
 import { changedScriptFindings, DRYRUN_RULE, isPowerShellSystem, scriptWarningLines, variantOf } from '../changes/dryrun-check.ts';
@@ -13,14 +14,17 @@ import { formatPath, parsePath, resolvePath } from '../changes/paths.ts';
 import { classifyFiles, type InputFile } from '../planners/index.ts';
 import { ENTRY_VALUE, isPlainObject, SECRET_MASK, SECRET_NAME } from '../safety.ts';
 import { maskForAudit } from '../audit.ts';
+import type { PlannerHolder } from '../planners/common.ts';
 import {
+  callTrace,
   defineTool,
   environmentWithAccess,
   exporterForEnvironment,
   type ResolvedEnvironment,
   type ToolGroup,
 } from './helpers.ts';
-import { choiceOutput, entryOutput, planFilesInto, plannerEnv } from './import.ts';
+import { detailInput } from './bulk.ts';
+import { choiceOutput, entryOutput, planFilesInto, plannerEnv, shortOverview } from './import.ts';
 
 type Any = any;
 
@@ -165,6 +169,35 @@ function auditEdit(args: Record<string, unknown>): unknown {
   };
 }
 
+/**
+ * One item read and the changes applied to its export (nothing is planned): the item as it is, as it
+ * will be, each change, and the notes (a rule's draft, the DryRun check of target system scripts).
+ * Throws when a change cannot be made.
+ */
+async function prepareEdit(reader: ItemReader, kind: CanonicalKind, item: Awaited<ReturnType<ItemReader['find']>>, changes: Changes) {
+  const def = KINDS[kind];
+  let doc = await reader.read(kind, item);
+  const notes: string[] = [];
+  if (kind === 'businessRule') {
+    const rule = doc.rule ?? {};
+    if (rule.hasDraft === true && isPlainObject(rule.draft)) {
+      // Edited as it is now: its draft (the import saves a draft)
+      doc = { ...doc, rule: { ...rule, condition: rule.draft.condition ?? rule.condition, entitlements: rule.draft.entitlements ?? rule.entitlements } };
+      notes.push('The rule has an unpublished draft: the changes are made to the draft\'s conditions and entitlements.');
+    }
+    notes.push(
+      'Business rules are saved as drafts (the condition and entitlements; the name, description and categories take effect right away): ' +
+        'publish the draft with helloid_plan_publish_rule and helloid_apply_publish_rule.',
+    );
+  }
+  const { doc: changed, details } = applyChanges(doc, changes, def.spec);
+  if (kind === 'targetSystem') {
+    const left = addScriptWarnings(doc, changed, details);
+    if (left.length) notes.push(...left);
+  }
+  return { doc, changed, details, notes };
+}
+
 const setInput = z.object({
   path: z.string().min(1).describe('The path in the export format of the helloid_get_* tools, e.g. "configuration.scripts.accountCreate", "policy.enabled", "configuration.mappingConfiguration.fields[name=mail].description"'),
   value: z.unknown().describe('The new value (JSON)'),
@@ -232,31 +265,14 @@ export const planEdit = defineTool({
     const changes = call.args.changes as Changes;
     if (!changes.set?.length && !changes.unset?.length && !changes.lists?.length) throw new Error('changes is empty: give set, unset or lists.');
     if (def.single && (call.args.id || call.args.name)) throw new Error(`${def.label} is a settings page: leave out id and name.`);
-    const reader = new ItemReader(exporterForEnvironment(environment, context, call.signal, true));
+    const { trace } = callTrace(context, call, 'helloid_plan_edit');
+    const reader = new ItemReader(exporterForEnvironment(environment, context, call.signal, true, trace));
     const item = await reader.find(kind, { id: call.args.id, name: call.args.name });
-    let doc = await reader.read(kind, item);
-    const notes: string[] = [];
-    if (kind === 'businessRule') {
-      const rule = doc.rule ?? {};
-      if (rule.hasDraft === true && isPlainObject(rule.draft)) {
-        // Edited as it is now: its draft (the import saves a draft)
-        doc = { ...doc, rule: { ...rule, condition: rule.draft.condition ?? rule.condition, entitlements: rule.draft.entitlements ?? rule.entitlements } };
-        notes.push('The rule has an unpublished draft: the changes are made to the draft\'s conditions and entitlements.');
-      }
-      notes.push(
-        'Business rules are saved as drafts (the condition and entitlements; the name, description and categories take effect right away): ' +
-          'publish the draft with helloid_plan_publish_rule and helloid_apply_publish_rule.',
-      );
-    }
-    const { doc: changed, details } = applyChanges(doc, changes, def.spec);
+    const { changed, details, notes } = await prepareEdit(reader, kind, item, changes);
     const keyOf = (d: ChangeDetail) => `${d.change === 'set' || d.change === 'unset' ? d.change : 'list'} ${d.path}`;
     const secretKeys = new Set(details.filter((d) => d.secretEntry).map(keyOf));
     notSecret.set(call.args.changes, new Set(details.map(keyOf).filter((key) => !secretKeys.has(key))));
-    if (kind === 'targetSystem') {
-      const left = addScriptWarnings(doc, changed, details);
-      if (left.length) notes.push(...left);
-    }
-    const holder = { signal: call.signal as AbortSignal | undefined };
+    const holder: PlannerHolder = { signal: call.signal as AbortSignal | undefined, trace, memo: new Map() };
     const env = plannerEnv(environment, context, holder);
     const input: InputFile[] = [{ name: `${def.label} "${item.name ?? def.label}"`, content: def.file(changed) }];
     const { files, skipped, kinds } = classifyFiles(input, env);
@@ -312,6 +328,251 @@ export const planEdit = defineTool({
 });
 
 // ---------------------------------------------------------------------------------------------
+// Bulk edit
+
+/** The most items one bulk plan takes (it is applied in one go, with no rollback). */
+export const MAX_BULK_ITEMS = 25;
+
+const bulkChangesInput = z
+  .object({
+    set: z.array(setInput).optional(),
+    unset: z.array(z.string().min(1)).optional(),
+    lists: z.array(listInput).optional(),
+  })
+  .describe('As in helloid_plan_edit: set, unset and list operations');
+
+const bulkItemInput = z.object({
+  kind: kindInput.optional().describe('The kind of this item; the top-level kind when left out'),
+  id: z.string().optional().describe('The item\'s ID'),
+  name: z.string().optional().describe('The item\'s name, instead of id (refused when several items have it)'),
+  changes: bulkChangesInput.optional().describe('The changes for this item only; the shared changes when left out'),
+});
+
+const filterInput = z
+  .object({
+    nameContains: z.string().min(1).optional().describe('Items whose name contains this text (case ignored)'),
+    nameRegex: z.string().min(1).optional().describe('Items whose name matches this regular expression (case ignored)'),
+  })
+  .describe('Select the items of "kind" by name. Give nameContains, nameRegex or both (both must match).');
+
+const hasChanges = (c: Changes | undefined): c is Changes => !!c && !!(c.set?.length || c.unset?.length || c.lists?.length);
+
+/** Any change values in the audit masked, as for helloid_plan_edit (nothing is known to be plain text here). */
+function auditBulkEdit(args: Record<string, unknown>): unknown {
+  const masked = (changes: unknown) => (isPlainObject(changes) ? (auditEdit({ changes }) as Any).changes : changes);
+  return {
+    ...args,
+    ...(args.changes ? { changes: masked(args.changes) } : {}),
+    ...(Array.isArray(args.items) ? { items: args.items.map((i: Any) => (isPlainObject(i) && i.changes ? { ...i, changes: masked(i.changes) } : i)) } : {}),
+  };
+}
+
+export const planBulkEdit = defineTool({
+  name: 'helloid_plan_bulk_edit',
+  title: 'Plan a partial change of several items',
+  description:
+    'Plans the same kind of partial change as helloid_plan_edit (set, unset, list operations; paths as in the helloid_get_* exports) ' +
+    `for several items at once, as ONE plan for helloid_apply_plan. Up to ${MAX_BULK_ITEMS} items per plan. Select the items one of two ways: ` +
+    '(1) items: an explicit list of {kind?, id or name, changes?}: the safest, nothing is picked up that you did not name; ' +
+    '(2) kind + filter {nameContains and/or nameRegex}: every item of that kind whose name matches (faster; the plan lists every ' +
+    'item it found, check that list before applying). changes is the shared change for every selected item; an item in items ' +
+    'may carry its own changes instead. ALL OR NOTHING: when any item cannot be changed (not found, a name that is not unique, a ' +
+    'path or list item that is not there, a refused change, an item the import would not do), NO plan is made and the error lists ' +
+    'every problem of every item, so they can be fixed in one go. Apply stops at the first failure and starts nothing after it, ' +
+    'but HelloID has no rollback: items done before the failure stay done (the apply result says which). A target system\'s ' +
+    'PowerShell scripts get the DryRun check per item (warnings, as in helloid_plan_edit); the dry-run tools do not take a bulk ' +
+    'plan (use helloid_plan_edit for one item you want to test). Settings pages are not bulk-editable. Business rules are saved ' +
+    'as drafts: publish them with helloid_plan_publish_rule. Writes nothing. Needs mode "plan" or "write".',
+  access: 'plan',
+  environment: true,
+  input: {
+    kind: kindInput.optional().describe('The kind of the items; needed for filter, and the default kind of items'),
+    items: z.array(bulkItemInput).min(1).optional().describe('An explicit list of the items to change'),
+    filter: filterInput.optional(),
+    changes: bulkChangesInput.optional().describe('The change for every selected item (and for the items in items without their own changes)'),
+    answers: answersInput,
+    detail: detailInput,
+  },
+  output: {
+    ...planOutputBase,
+    items: z
+      .array(
+        z.object({
+          kind: z.string(),
+          id: z.string().nullable(),
+          name: z.string().nullable(),
+          changes: z.array(changeOutput).describe('Empty in short detail'),
+          notes: z.array(z.string()),
+        }),
+      )
+      .describe('Every item that is changed, with each change (old and new value)'),
+  },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  auditArguments: auditBulkEdit,
+  async handler(call, context) {
+    const environment = call.environment;
+    const { items: listed, filter } = call.args;
+    const shared = call.args.changes as Changes | undefined;
+    const issues: string[] = [];
+    // What to change: { kind, ref, changes }, in the order given
+    const targets: Array<{ kind: CanonicalKind; ref: { id?: string | undefined; name?: string | undefined } | { found: Awaited<ReturnType<ItemReader['find']>> }; changes: Changes; label: string }> = [];
+
+    if (!listed && !filter) throw new Error('Select the items: give items (a list), or kind and filter.');
+    if (listed && filter) throw new Error('Give items or filter, not both.');
+    if (shared && !hasChanges(shared)) throw new Error('changes is empty: give set, unset or lists.');
+    const defaultKind = call.args.kind ? canonicalKind(call.args.kind) : undefined;
+    const { trace } = callTrace(context, call, 'helloid_plan_bulk_edit');
+    const reader = new ItemReader(exporterForEnvironment(environment, context, call.signal, true, trace));
+
+    if (filter) {
+      if (!defaultKind) throw new Error('A filter needs kind.');
+      if (KINDS[defaultKind].single) throw new Error(`${KINDS[defaultKind].label} is a settings page: it is not bulk-editable (use helloid_plan_edit).`);
+      if (!filter.nameContains && !filter.nameRegex) throw new Error('The filter needs nameContains or nameRegex (it will not select every item).');
+      if (!hasChanges(shared)) throw new Error('A filter needs changes (the change for every item it finds).');
+      let regex: RegExp | undefined;
+      if (filter.nameRegex) {
+        try {
+          regex = new RegExp(filter.nameRegex, 'i');
+        } catch (e) {
+          throw new Error(`nameRegex is not a valid regular expression: ${(e as Error).message}`);
+        }
+      }
+      const contains = filter.nameContains?.toLowerCase();
+      const all = await reader.list(defaultKind);
+      const found = all.filter((i) => typeof i.name === 'string' && (!contains || i.name.toLowerCase().includes(contains)) && (!regex || regex.test(i.name)));
+      if (!found.length) throw new Error(`No ${KINDS[defaultKind].label} matches the filter (of ${all.length}).`);
+      if (found.length > MAX_BULK_ITEMS) {
+        throw new Error(`${found.length} ${KINDS[defaultKind].label}s match the filter; one plan takes at most ${MAX_BULK_ITEMS}. Narrow the filter or use items.`);
+      }
+      for (const item of found) targets.push({ kind: defaultKind, ref: { found: item }, changes: shared, label: `${KINDS[defaultKind].label} "${item.name}"` });
+    } else {
+      if (listed!.length > MAX_BULK_ITEMS) throw new Error(`${listed!.length} items; one plan takes at most ${MAX_BULK_ITEMS}. Split them over several plans.`);
+      for (const [n, wanted] of listed!.entries()) {
+        const kind = wanted.kind ? canonicalKind(wanted.kind) : defaultKind;
+        const given = wanted.id ?? wanted.name;
+        const label = `item ${n + 1}${given ? ` (${given})` : ''}`;
+        if (!kind) {
+          issues.push(`${label}: no kind (give kind on the item or at the top).`);
+          continue;
+        }
+        if (KINDS[kind].single) {
+          issues.push(`${label}: ${KINDS[kind].label} is a settings page: it is not bulk-editable (use helloid_plan_edit).`);
+          continue;
+        }
+        if (!wanted.id && !wanted.name) {
+          issues.push(`${label}: give id or name.`);
+          continue;
+        }
+        const changes = (wanted.changes ?? shared) as Changes | undefined;
+        if (!hasChanges(changes)) {
+          issues.push(`${label}: no changes (give changes on the item, or shared changes at the top).`);
+          continue;
+        }
+        targets.push({ kind, ref: { id: wanted.id, name: wanted.name }, changes, label: `${KINDS[kind].label} ${given ? `"${given}"` : label}` });
+      }
+    }
+
+    // Every item is read and changed in memory first: all the problems are collected, nothing is planned yet
+    type Prepared = { kind: CanonicalKind; item: Awaited<ReturnType<ItemReader['find']>>; changed: Any; details: ChangeDetail[]; notes: string[]; label: string };
+    const prepared: Prepared[] = [];
+    // One slot per target, so the problems come in the order the items were given
+    const slots: Array<{ issue?: string; prepared?: Prepared }> = targets.map(() => ({}));
+    const seen = new Set<string>();
+    const toRead: Array<{ index: number; target: (typeof targets)[number]; item: Prepared['item'] }> = [];
+    for (const [index, target] of targets.entries()) {
+      try {
+        const item = 'found' in target.ref ? target.ref.found : await reader.find(target.kind, target.ref);
+        const key = `${target.kind}|${item.id}`;
+        if (seen.has(key)) slots[index]!.issue = `${target.label}: selected more than once.`;
+        else {
+          seen.add(key);
+          toRead.push({ index, target, item });
+        }
+      } catch (e) {
+        slots[index]!.issue = `${target.label}: ${(e as Error).message}`;
+      }
+    }
+    // (the items are only read here: a few at a time)
+    await mapLimit(toRead, READ_CONCURRENCY, async ({ index, target, item }) => {
+      try {
+        const { changed, details, notes } = await prepareEdit(reader, target.kind, item, target.changes);
+        slots[index]!.prepared = { kind: target.kind, item, changed, details, notes, label: `${KINDS[target.kind].label} "${item.name ?? item.id}"` };
+      } catch (e) {
+        slots[index]!.issue = `${target.label}: ${(e as Error).message}`;
+      }
+    });
+    for (const slot of slots) {
+      if (slot.issue) issues.push(slot.issue);
+      if (slot.prepared) prepared.push(slot.prepared);
+    }
+    const refused = (list: string[]) =>
+      new Error(`Nothing is planned: ${list.length} problem(s). Fix them and plan again (all or nothing).\n${list.map((s) => `- ${s}`).join('\n')}`);
+    if (issues.length) throw refused(issues);
+
+    const holder: PlannerHolder = { signal: call.signal as AbortSignal | undefined, trace, memo: new Map() };
+    const env = plannerEnv(environment, context, holder);
+    const input: InputFile[] = prepared.map((p) => ({ name: p.label, content: KINDS[p.kind].file(p.changed) }));
+    const { files, skipped, kinds } = classifyFiles(input, env);
+    if (skipped.length || files.length !== prepared.length) throw refused(skipped.length ? skipped : ['some changed items are not files the import takes']);
+    const outcome = await planFilesInto({
+      environment,
+      sessionId: call.sessionId,
+      context,
+      env,
+      holder,
+      files,
+      kinds,
+      answers: call.args.answers ?? {},
+      checkScripts: false,
+      strict: true,
+    });
+    // An item the import will not do (❌) stops the whole plan, with every reason
+    const wontDo = outcome.entries.filter((e) => e.status === 'skip');
+    if (wontDo.length) throw refused(wontDo.map((e) => `${e.label}: ${e.details.join(' ') || 'the import will not do it'}`));
+
+    const short = call.args.detail === 'short';
+    const rows = prepared.map((p) => ({
+      kind: p.kind as string,
+      id: p.item.id,
+      name: p.item.name,
+      changes: short ? [] : p.details.map(changeRow),
+      notes: p.notes,
+    }));
+    const notes: string[] = [];
+    const newProperties = prepared.flatMap((p) => p.details.map(changeRow).filter((c) => c.newProperty).map((c) => `${p.item.name ?? p.item.id}: ${c.target}`));
+    if (newProperties.length) notes.push(`New properties (not in the export; check their names): ${newProperties.join(', ')}.`);
+    if (prepared.some((p) => p.kind === 'businessRule')) notes.push('Business rules are saved as drafts: publish them with helloid_plan_publish_rule.');
+    notes.push('The apply stops at the first failure; HelloID has no rollback, so items done before a failure stay done.');
+    const itemText = rows
+      .map((r) => {
+        const lines = r.changes.map((c) => {
+          const line = `    - ${c.change} ${c.target}: ${c.before ?? '(none)'} -> ${c.after ?? '(none)'}${c.newProperty ? ' (NEW property)' : ''}`;
+          const warnings = c.warnings.length ? `\n${c.warnings.map((w) => `        ⚠️ ${w}`).join('\n')}` : '';
+          return (c.text ? `${line}\n${c.text.diff.split('\n').map((l) => `        ${l}`).join('\n')}` : line) + warnings;
+        });
+        const itemNotes = r.notes.filter((n) => !n.startsWith('Business rules are saved as drafts'));
+        return `  ${r.kind} "${r.name ?? r.id}":\n${lines.join('\n')}${itemNotes.length ? `\n${itemNotes.map((n) => `    ${n}`).join('\n')}` : ''}`;
+      })
+      .join('\n');
+    const shortItems = prepared
+      .map((p) => `  ${p.label}: ${p.details.length} change(s)${p.notes.filter((n) => !n.startsWith('Business rules are saved as drafts')).map((n) => `\n    ${n}`).join('')}`)
+      .join('\n');
+    const overview = short
+      ? `Requested changes of ${rows.length} item(s) (short):\n${shortItems}\n\n${shortOverview(outcome.entries)}${notes.length ? `\n\n${notes.join('\n')}` : ''}`
+      : `Requested changes of ${rows.length} item(s):\n${itemText}\n\n${outcome.overview}${notes.length ? `\n\n${notes.join('\n')}` : ''}`;
+    const entries = short ? outcome.entries.map((e) => ({ ...e, details: e.status === 'note' || e.status === 'skip' ? e.details : [] })) : outcome.entries;
+    const structured = { planId: outcome.planId, expiresAt: outcome.expiresAt, items: rows, entries, choices: outcome.choices, overview, notes };
+    const content = [{ type: 'text' as const, text: overview }];
+    const what = `${rows.length} item(s) changed in bulk`;
+    if (outcome.open.length) {
+      return { summary: `${what}: ${outcome.open.length} special case(s) need a choice before the plan (see choices). Ask the user, or pass the defaults in answers, and plan again.`, structured, content };
+    }
+    if (!outcome.planId) return { summary: `${what}: nothing to do (the items are already so; see the overview).`, structured, content };
+    return { summary: `Plan ${outcome.planId} (valid 30 minutes): ${what}, ${outcome.toDo} to do. Run it with helloid_apply_plan.`, structured, content };
+  },
+});
+
+// ---------------------------------------------------------------------------------------------
 // Copy between environments
 
 const copyItemInput = z.object({
@@ -352,7 +613,8 @@ export const planCopy = defineTool({
     if (sourceEnvironment === targetEnvironment) throw new Error('sourceEnvironment and targetEnvironment are the same: use helloid_plan_edit to change an item.');
     const source = environmentWithAccess(context, sourceEnvironment, 'read');
     const target: ResolvedEnvironment = environmentWithAccess(context, targetEnvironment, 'plan');
-    const reader = new ItemReader(exporterForEnvironment(source, context, call.signal, true));
+    const { trace } = callTrace(context, call, 'helloid_plan_copy', { label: `${sourceEnvironment} -> ${targetEnvironment}` });
+    const reader = new ItemReader(exporterForEnvironment(source, context, call.signal, true, trace));
     const input: InputFile[] = [];
     const items: Array<{ kind: CanonicalKind; id: string | null; name: string | null }> = [];
     const notes: string[] = [
@@ -371,7 +633,7 @@ export const planCopy = defineTool({
       if (kind === 'targetSystem') notes.push(`Target system "${item.name}" is copied with its notifications and its business rule links (rules found by ID in the target).`);
     }
     if (items.some((i) => i.kind === 'businessRule')) notes.push('Business rules are saved as drafts in the target: publish them with helloid_plan_publish_rule.');
-    const holder = { signal: call.signal as AbortSignal | undefined };
+    const holder: PlannerHolder = { signal: call.signal as AbortSignal | undefined, trace, memo: new Map() };
     const env = plannerEnv(target, context, holder);
     const { files, skipped, kinds } = classifyFiles(input, env);
     if (!files.length) throw new Error(`Nothing the import takes: ${skipped.join('; ')}`);
@@ -419,5 +681,5 @@ export const planCopy = defineTool({
   },
 });
 
-export const editTools: ToolGroup = [planEdit, planCopy];
+export const editTools: ToolGroup = [planEdit, planBulkEdit, planCopy];
 

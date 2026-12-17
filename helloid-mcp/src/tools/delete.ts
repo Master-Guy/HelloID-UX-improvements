@@ -5,6 +5,7 @@
 // back that the item is gone. Only the kinds of DESIGN.md's table can be deleted.
 
 import { z } from 'zod';
+import { HelloIdHttpError } from '../helloid/client.ts';
 import { cachebust, DELETE_PATHS, GATEWAY, type QueryValue, TAKE_ALL } from '../helloid/endpoints.ts';
 import { type Exporter, NotFoundError, RULE_ENTITLEMENT_FIELDS, rowsOf, targetConfigurationPath } from '../helloid/exports.ts';
 import { maskNotificationSystem, maskSourceSystem, maskTargetConfiguration, RefusedError, requireRevokingRuleDelete } from '../safety.ts';
@@ -155,7 +156,11 @@ const HANDLERS: Record<DeleteKind, KindHandler> = {
       return { name: String(row.name ?? rule?.name ?? ''), raw: { rule, published, hasDraft }, masked: rule, published, hasDraft };
     },
     async checks(reader, id, item) {
-      const answer = await reader.get(GATEWAY.ruleResultPersons(id), { skip: 0, take: RULE_PERSONS_TAKE });
+      // (a rule that was never evaluated has no result: HelloID answers 404, which means no persons)
+      const answer = await reader.get(GATEWAY.ruleResultPersons(id), { skip: 0, take: RULE_PERSONS_TAKE }).catch((e) => {
+        if (e instanceof HelloIdHttpError && e.status === 404) return null;
+        throw e;
+      });
       const persons = rowsOf(answer);
       const personCount = typeof answer?.totalRowCount === 'number' ? answer.totalRowCount : persons.length;
       const rule = item.masked as Any;

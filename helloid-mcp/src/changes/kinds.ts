@@ -55,9 +55,17 @@ export class ItemReader {
     return this.directory;
   }
 
-  /** The items of a kind. */
+  private readonly lists = new Map<CanonicalKind, Promise<ItemRef[]>>();
+
+  /** The items of a kind (read once per reader: a reader lives for one tool call, which does not write). */
   list(kind: CanonicalKind): Promise<ItemRef[]> {
-    return KINDS[kind].list(this);
+    let list = this.lists.get(kind);
+    if (!list) {
+      list = KINDS[kind].list(this);
+      this.lists.set(kind, list);
+      list.catch(() => this.lists.delete(kind));
+    }
+    return list;
   }
 
   /** One item, by ID, else by name (refused when the name is not unique). */

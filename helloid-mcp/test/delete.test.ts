@@ -394,3 +394,66 @@ describe('settings and plan refusals', () => {
     assert.equal(line.changes, undefined);
   });
 });
+
+describe('helloid_plan_bulk_delete and helloid_apply_bulk_delete', () => {
+  const bplan = (more: Record<string, unknown>) => callTool(client, 'helloid_plan_bulk_delete', { environment: 'training', ...more });
+  const bapply = (planId: string, confirmNames: string[]) => callTool(client, 'helloid_apply_bulk_delete', { environment: 'training', planId, confirmNames });
+
+  it('is refused without allowBulkDelete, even with allowDelete', async () => {
+    const result = await bplan({ ruleIds: [IDS.r3] });
+    assert.equal(result.isError, true);
+    assert.match(resultText(result), /allowBulkDelete/);
+  });
+
+  it('deletes draft-only rules with /true, needs the exact names, and reads back', async () => {
+    await restart({ allowBulkDelete: true });
+    const result = await bplan({ ruleIds: [IDS.r3] });
+    assert.ok(!result.isError, resultText(result));
+    const planned = result.structuredContent as any;
+    assert.deepEqual(planned.confirmNames, [planned.rules[0].name]);
+    const wrong = await bapply(planned.planId, ['nope']);
+    assert.equal(wrong.isError, true);
+    assert.match(resultText(wrong), /confirmNames/);
+    assert.deepEqual(deletes(fake.state.gatewayRequests), []);
+    const applied = await bapply(planned.planId, planned.confirmNames);
+    assert.ok(!applied.isError, resultText(applied));
+    assert.equal((applied.structuredContent as any).deleted, 1);
+    assert.deepEqual(deletes(fake.state.gatewayRequests), [`DELETE /service/rules/api/rules/${IDS.r3}/true`]);
+  });
+
+  it('is all or nothing, and a published rule needs ruleEntitlements', async () => {
+    await restart({ allowBulkDelete: true });
+    const problems = await bplan({ ruleIds: [IDS.r3, 'ffffffff-0000-4000-8000-000000000000'] });
+    assert.equal(problems.isError, true);
+    assert.match(resultText(problems), /no business rule with this ID/);
+    const open = await bplan({ ruleIds: [IDS.r1, IDS.r3] });
+    assert.equal(open.isError, true);
+    assert.match(resultText(open), /ruleEntitlements is required/);
+    const revoke = await bplan({ ruleIds: [IDS.r1], ruleEntitlements: 'revoke' });
+    assert.match(resultText(revoke), /allowRevokingRuleDelete/);
+    const unmanaged = await bplan({ ruleIds: [IDS.r1, IDS.r3], ruleEntitlements: 'unmanaged' });
+    assert.ok(!unmanaged.isError, resultText(unmanaged));
+    const applied = await bapply((unmanaged.structuredContent as any).planId, (unmanaged.structuredContent as any).confirmNames);
+    assert.ok(!applied.isError, resultText(applied));
+    assert.deepEqual(deletes(fake.state.gatewayRequests).sort(), [`DELETE /service/rules/api/rules/${IDS.r1}/false`, `DELETE /service/rules/api/rules/${IDS.r3}/true`].sort());
+  });
+});
+
+describe('a rule that was never evaluated (HelloID answers 404 for its persons)', () => {
+  const never = () =>
+    fake.route('GET', `/service/rule-evaluation/api/evaluation/results/rule/${IDS.r3}/persons`, () => ({ status: 404, body: { message: 'Not found' } }));
+
+  it('single plan_delete counts it as 0 persons', async () => {
+    never();
+    const planned = await planOk('businessRule', IDS.r3);
+    assert.equal(planned.checks.personsInRuleLastEvaluation.total, 0);
+  });
+
+  it('bulk plan counts it as 0 persons', async () => {
+    await restart({ allowBulkDelete: true });
+    never();
+    const result = await callTool(client, 'helloid_plan_bulk_delete', { environment: 'training', ruleIds: [IDS.r3] });
+    assert.ok(!result.isError, resultText(result));
+    assert.equal((result.structuredContent as any).rules[0].personsInRuleLastEvaluation, 0);
+  });
+});

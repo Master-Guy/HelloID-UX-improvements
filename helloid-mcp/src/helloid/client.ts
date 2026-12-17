@@ -75,7 +75,15 @@ export function parseJson<T = unknown>(response: HelloIdResponse): T {
   return JSON.parse(response.text) as T;
 }
 
+/**
+ * Told about a gateway request when it starts; returns what to call when it ends, with its outcome
+ * (the HTTP status, or the failure) and how long the session and token preparation took.
+ */
+export type RequestTrace = (method: string, path: string) => (outcome: string, prepareMs: number) => void;
+
 export interface GatewayRequest {
+  /** Timing and progress of this request (the plan and apply tools set it). */
+  trace?: RequestTrace;
   method?: string;
   /** Path on the gateway, e.g. /service/rules/api/rules/overview. */
   path: string;
@@ -279,17 +287,28 @@ export class HelloIdClient {
    * NoGatewayError when the environment has no Provisioning gateway.
    */
   async gateway(request: GatewayRequest): Promise<HelloIdResponse> {
-    await this.ensureGateway();
-    if (this.tokenNeedsRenewal()) await this.renewToken();
-    let response = await this.sendGateway(request);
-    if (response.status === 401) {
-      await this.renewToken();
-      response = await this.sendGateway(request);
+    const done = request.trace?.(request.method ?? 'GET', request.query ? withQuery(request.path, request.query) : request.path);
+    const started = this.now();
+    let prepared: number | undefined;
+    try {
+      await this.ensureGateway();
+      if (this.tokenNeedsRenewal()) await this.renewToken();
+      prepared = this.now();
+      let response = await this.sendGateway(request);
+      if (response.status === 401) {
+        await this.renewToken();
+        response = await this.sendGateway(request);
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw new HelloIdHttpError(response.status, request.method ?? 'GET', request.path, response.text);
+      }
+      done?.(String(response.status), prepared - started);
+      return response;
+    } catch (e) {
+      // (a failure before the request is sent: the whole time was preparation)
+      done?.(e instanceof HelloIdHttpError ? String(e.status) : `failed: ${e instanceof Error ? e.message : String(e)}`, (prepared ?? this.now()) - started);
+      throw e;
     }
-    if (response.status < 200 || response.status >= 300) {
-      throw new HelloIdHttpError(response.status, request.method ?? 'GET', request.path, response.text);
-    }
-    return response;
   }
 
   /** A gateway request whose answer is JSON. */

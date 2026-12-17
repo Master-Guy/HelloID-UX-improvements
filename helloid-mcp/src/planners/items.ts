@@ -105,6 +105,11 @@ export interface ItemType {
   item(data: Any): Any;
   idOf(item: Any): Any;
   nameOf(item: Any): Any;
+  /**
+   * (not in the userscript) the item by its ID without listing all items first; undefined when there
+   * is no such item (then the touch looks by name in the list, as before). Only for types where read() is a request.
+   */
+  readById?(id: string): Promise<Any | undefined>;
   prepare(data: Any, match: Any, ctx: Any): Promise<Any>;
   write(plan: Any, ctx: Any): Promise<void>;
   /** (not in the userscript) the item as HelloID has it, for the fingerprints and the audit */
@@ -179,6 +184,14 @@ export function itemTypes(env: PlannerEnv): ItemType[] {
       await sendToGateway(IMPORT_PATHS.rules, 'POST', { ...rule, ...plan.wanted });
     },
     read: (match) => fetchFromGateway(IMPORT_PATHS.rule(match.ruleId)),
+    readById: async (id) => {
+      try {
+        return await fetchFromGateway(IMPORT_PATHS.rule(id));
+      } catch (e) {
+        if (/ answered 404 /.test(String((e as Error)?.message))) return undefined;
+        throw e;
+      }
+    },
   };
 
   // Toxic policies: the entitlements by their system, type and name
@@ -334,7 +347,14 @@ function itemTouch(type: ItemType, find: { id: Any; name: Any }): Touch {
     key: `${type.contents}:${find.id ?? ''}:${find.name ?? ''}`,
     label: `${KIND_LABELS[type.contents]!.replace(/s$/, '').replace(/ie$/, 'y').toLowerCase()} "${find.name ?? find.id}"`,
     async read() {
-      const here = await type.list(await type.context());
+      // By ID where the type can: one request, without the list of all items
+      if (find.id && type.readById) {
+        const direct = await type.readById(String(find.id));
+        if (direct !== undefined) return direct;
+      }
+      // (list of every type ignores its context: not built here, it would read every system and the whole
+      // list of entitlements again for each read of each item, before and after each item of an apply)
+      const here = await type.list({});
       const match =
         here.find((h) => find.id && type.idOf(h) === find.id) ?? (find.name !== undefined ? here.find((h) => sameText(type.nameOf(h), find.name)) : undefined);
       return match ? type.read(match) : null;

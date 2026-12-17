@@ -25,7 +25,7 @@ before(async () => {
 after(() => fake.close());
 
 const FLAGS = { allowRetryActions: true, allowApproveBlocked: true, allowEnforce: true };
-const START = '/service/rule-evaluation/api/evaluation/start';
+const START = '/service/rule-enforcement/api/enforcement-run/start';
 
 /** Runs started by the fake: each ends at once, with the report rows of the fixture's run 2. */
 function installStart() {
@@ -38,7 +38,7 @@ function installStart() {
       startDateUtc: `2026-03-0${started}T10:00:00Z`,
       endDateUtc: `2026-03-0${started}T10:01:00Z`,
       state: 3,
-      enforce: r.query.get('enforce') === 'true',
+      enforce: r.query.get('executeActions') === 'true' && r.query.get('createResources') === 'true',
       stageFailed: false,
     });
     const rows = data.evaluationReport.filter((row: any) => row.runId === IDS.run2);
@@ -271,7 +271,7 @@ describe('enforcement', () => {
 
   it('plans with an evaluation without enforcement, and shows its report with labels', async () => {
     const planned = await ok('helloid_plan_enforcement');
-    assert.deepEqual(writes(), [`POST ${START}?enforce=false `]);
+    assert.deepEqual(writes(), [`POST ${START}?executeActions=false&createResources=false `]);
     assert.equal(planned.evaluationRun.enforce, false);
     assert.equal(planned.expected.actions, 3);
     assert.deepEqual(planned.expected.byOperation, { Revoke: 2, Update: 1 });
@@ -284,7 +284,7 @@ describe('enforcement', () => {
   it('applies with confirmEnvironment: starts with enforce=true and answers the run ID (no wait)', async () => {
     const planned = await ok('helloid_plan_enforcement');
     const applied = await ok('helloid_apply_enforcement', { planId: planned.planId, confirmEnvironment: 'training' });
-    assert.deepEqual(writes(), [`POST ${START}?enforce=false `, `POST ${START}?enforce=true `]);
+    assert.deepEqual(writes(), [`POST ${START}?executeActions=false&createResources=false `, `POST ${START}?executeActions=true&createResources=true `]);
     assert.equal(applied.finished, false);
     assert.equal(applied.runId, data.evaluationRuns[0].id);
     assert.equal(data.evaluationRuns[0].enforce, true);
@@ -311,7 +311,7 @@ describe('enforcement', () => {
     for (const wrong of ['Training', 'training ', 'other']) {
       await refused('helloid_apply_enforcement', { planId: planned.planId, confirmEnvironment: wrong }, /is not exactly the environment's name \("training"\)\. Nothing was started/);
     }
-    assert.ok(!writes().some((w) => w.includes('enforce=true')));
+    assert.ok(!writes().some((w) => w.includes('executeActions=true')));
   });
 
   it('refuses while a run is in progress, at plan and at apply', async () => {
@@ -319,7 +319,7 @@ describe('enforcement', () => {
     data.evaluationRuns.unshift({ id: 'eeeeeeee-eeee-4eee-8eee-0000000000ff', startDateUtc: '2026-03-09T10:00:00Z', endDateUtc: null, state: 1, enforce: false, stageFailed: false });
     await refused('helloid_apply_enforcement', { planId: planned.planId, confirmEnvironment: 'training' }, /an evaluation or enforcement run is in progress/);
     await refused('helloid_plan_enforcement', {}, /an evaluation or enforcement run is in progress/);
-    assert.ok(!writes().some((w) => w.includes('enforce=true')));
+    assert.ok(!writes().some((w) => w.includes('executeActions=true')));
   });
 
   it('refuses when another run started since the plan', async () => {
@@ -334,7 +334,7 @@ describe('enforcement', () => {
     await refused('helloid_apply_enforcement', { planId: planned.planId, confirmEnvironment: 'training' }, /another MCP session/, other);
     await ok('helloid_apply_enforcement', { planId: planned.planId, confirmEnvironment: 'training' });
     await refused('helloid_apply_enforcement', { planId: planned.planId, confirmEnvironment: 'training' }, /applied already/);
-    assert.equal(writes().filter((w) => w.includes('enforce=true')).length, 1);
+    assert.equal(writes().filter((w) => w.includes('executeActions=true')).length, 1);
   });
 
   it('the plan needs allowEvaluate too (it runs an evaluation)', async () => {
@@ -345,7 +345,7 @@ describe('enforcement', () => {
 
   it('helloid_start_evaluation still never enforces, with allowEnforce on', async () => {
     await ok('helloid_start_evaluation', { wait: true });
-    assert.deepEqual(writes(), [`POST ${START}?enforce=false `]);
+    assert.deepEqual(writes(), [`POST ${START}?executeActions=false&createResources=false `]);
     const schema = (await client.listTools()).tools.find((t) => t.name === 'helloid_start_evaluation')!.inputSchema;
     assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ['environment', 'wait'], 'no enforce argument');
   });

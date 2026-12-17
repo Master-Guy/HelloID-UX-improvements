@@ -6,6 +6,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { parseEventStream } from '../helloid/client.ts';
+import { mapLimit, READ_CONCURRENCY } from '../concurrency.ts';
 import { GATEWAY, TAKE_ALL } from '../helloid/endpoints.ts';
 import { rowsOf } from '../helloid/exports.ts';
 import {
@@ -22,7 +23,13 @@ import {
   str,
   type ToolGroup,
 } from './helpers.ts';
+import { OPERATION_LABELS } from './actions.ts';
 import { typeName } from './rules.ts';
+
+/** The operation codes of an evaluation report: those of the action history, and 3 Unmanage (confirmed by the user). */
+export const REPORT_OPERATION_LABELS: Record<number, string> = { ...OPERATION_LABELS, 3: 'Unmanage' };
+/** The origin codes of an evaluation report that are known: 7 Removed from rule (confirmed by the user); the others stay codes. */
+export const REPORT_ORIGIN_LABELS: Record<number, string> = { 7: 'Removed from rule' };
 
 export const runRow = z.object({
   id: z.string().nullable(),
@@ -38,12 +45,12 @@ export const toRunRow = (r: any) => ({
   startDateUtc: str(r?.startDateUtc),
   endDateUtc: str(r?.endDateUtc),
   state: num(r?.state),
-  enforce: bool(r?.enforce),
+  enforce: bool(r?.executeActions ?? r?.enforce),
   stageFailed: bool(r?.stageFailed),
 });
 
 export async function readRuns(environment: ResolvedEnvironment, take: number, signal?: AbortSignal) {
-  return environment.client.gatewayJson<any>({ path: GATEWAY.evaluationRuns, query: { take }, signal });
+  return environment.client.gatewayJson<any>({ path: GATEWAY.evaluationRuns, query: { skip: 0, take }, signal });
 }
 
 export const listEvaluationRuns = defineTool({
@@ -74,9 +81,11 @@ const reportRow = z.object({
   entitlementType: z.string().nullable().describe('Account, AccountAccess or Permission'),
   entitlementName: z.string().nullable(),
   permissionDefinitionDisplayName: z.string().nullable(),
-  operation: z.number().nullable().describe('HelloID\'s operation code'),
+  operation: z.number().nullable().describe('HelloID\'s operation code: 0 Grant, 1 Revoke, 2 Update, 3 Unmanage'),
+  operationLabel: z.string().nullable().describe('null for a code without a known label'),
   actionState: z.number().nullable().describe('HelloID\'s action state code'),
   origins: z.array(z.number()).describe('HelloID\'s origin codes'),
+  originLabels: z.array(z.string().nullable()).describe('One per origin; only 7 (Removed from rule) is known, the others are null'),
 });
 
 export const toReportRow = (r: any) => ({
@@ -88,9 +97,15 @@ export const toReportRow = (r: any) => ({
   entitlementName: str(r?.entitlementName),
   permissionDefinitionDisplayName: str(r?.permissionDefinitionDisplayName),
   operation: num(r?.operation),
+  operationLabel: typeof r?.operation === 'number' ? (REPORT_OPERATION_LABELS[r.operation] ?? null) : null,
   actionState: num(r?.actionState),
-  origins: Array.isArray(r?.origins) ? r.origins.filter((o: unknown) => typeof o === 'number') : [],
+  ...originsOf(r?.origins),
 });
+
+function originsOf(value: unknown) {
+  const origins: number[] = Array.isArray(value) ? value.filter((o: unknown): o is number => typeof o === 'number') : [];
+  return { origins, originLabels: origins.map((o) => REPORT_ORIGIN_LABELS[o] ?? null) };
+}
 
 export const getEvaluationReport = defineTool({
   name: 'helloid_get_evaluation_report',
@@ -283,6 +298,72 @@ export const evaluateRulePersons = defineTool({
   },
 });
 
+
+/** The most rules helloid_evaluate_rules_persons previews in one call. */
+export const MAX_BULK_EVALUATE = 50;
+
+export const evaluateRulesPersons = defineTool({
+  name: 'helloid_evaluate_rules_persons',
+  title: 'Preview the persons of several rules',
+  description:
+    `The bulk version of helloid_evaluate_rule_persons: up to ${MAX_BULK_EVALUATE} stored rules (ruleIds) in one call, a few at a ` +
+    'time, each with HelloID\'s own preview. Per rule: how many persons it would match (total) and, with names > 0, the first ' +
+    'names. A rule that cannot be previewed (not found, HelloID\'s error) is reported in its own row; it does not fail the call. ' +
+    'Changes nothing in HelloID. Needs allowEvaluate for the environment (any mode). For the full list of one rule use ' +
+    'helloid_evaluate_rule_persons.',
+  access: 'evaluate',
+  environment: true,
+  input: {
+    ruleIds: z.array(z.string().min(1)).min(1).max(MAX_BULK_EVALUATE).describe('The stored rules (helloid_list_business_rules)'),
+    names: z.number().int().min(0).max(50).default(0).describe('How many names per rule to return; 0 (default): only the counts'),
+  },
+  output: {
+    count: z.number(),
+    rules: z.array(
+      z.object({
+        ruleId: z.string(),
+        name: z.string().nullable(),
+        total: z.number().nullable().describe('The number of persons the rule would match; null when the preview failed'),
+        persons: z.array(z.string()).describe('The first names (as many as names asked for)'),
+        error: z.string().nullable(),
+      }),
+    ),
+  },
+  annotations: readAnnotations,
+  async handler(call) {
+    const { ruleIds, names } = call.args;
+    const { client } = call.environment;
+    const rules = await mapLimit(ruleIds, READ_CONCURRENCY, async (ruleId) => {
+      try {
+        const body = await client.gatewayJson<any>({ path: GATEWAY.rule(ruleId), signal: call.signal });
+        const response = await client.gateway({
+          method: 'POST',
+          path: GATEWAY.evaluateRulePersons,
+          query: { skip: 0, take: Math.max(names, 1), calculateTotalRowCount: true },
+          body,
+          accept: 'text/event-stream',
+          signal: call.signal,
+        });
+        const parsed = parseRulePersons(response.text);
+        return {
+          ruleId,
+          name: typeof body?.name === 'string' ? body.name : null,
+          total: parsed.totalRowCount ?? parsed.persons.length,
+          persons: parsed.persons.slice(0, names),
+          error: null,
+        };
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        return { ruleId, name: null, total: null, persons: [], error: status === 404 ? `there is no business rule '${ruleId}'` : (error as Error).message };
+      }
+    });
+    const failed = rules.filter((r) => r.error !== null).length;
+    return {
+      summary: `${rules.length - failed} of ${rules.length} rule(s) previewed${failed ? `, ${failed} failed (see error)` : ''}.`,
+      structured: { count: rules.length, rules },
+    };
+  },
+});
 // ---------------------------------------------------------------------------------------------
 // A full evaluation
 
@@ -327,14 +408,14 @@ export function summarizeReport(rows: ReportRow[]) {
 }
 
 /**
- * Starts a full run: POST evaluation/start?enforce=<enforce>, no body. Answers the run ID.
+ * Starts a full run: POST enforcement-run/start?executeActions=<enforce>&createResources=<enforce>, no body. Answers the run ID.
  * helloid_start_evaluation always passes false; only helloid_apply_enforcement passes true.
  */
 export async function startRun(environment: ResolvedEnvironment, enforce: boolean, signal?: AbortSignal): Promise<string> {
   const answer = await environment.client.gatewayJson<unknown>({
     method: 'POST',
     path: GATEWAY.evaluationStart,
-    query: { enforce },
+    query: { executeActions: enforce, createResources: enforce },
     signal,
   });
   const runId = typeof answer === 'string' ? answer : str((answer as any)?.id ?? (answer as any)?.runId);
@@ -429,5 +510,6 @@ export const evaluationTools: ToolGroup = [
   getEvaluationReport,
   getEvaluationLogging,
   evaluateRulePersons,
+  evaluateRulesPersons,
   startEvaluation,
 ];

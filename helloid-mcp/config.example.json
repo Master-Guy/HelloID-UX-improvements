@@ -7,7 +7,7 @@
     "closeAfterLogin": true
   },
   "audit": { "dir": "%LOCALAPPDATA%\\helloid-mcp\\audit" },
-  "console": { "changes": true, "refusals": true, "errors": true, "reads": false, "sessions": true },
+  "console": { "changes": true, "refusals": true, "errors": true, "reads": false, "sessions": true, "requests": true },
   "safety": { "readOnly": false },
   "environments": {
     "training": {
@@ -17,6 +17,7 @@
       "allowEvaluate": true,
       "allowDelete": false,
       "allowRevokingRuleDelete": false,
+      "allowBulkDelete": false,
       "allowRevokingRulePublish": false,
       "allowRetryActions": false,
       "allowApproveBlocked": false,

@@ -362,7 +362,7 @@ describe('helloid_check_health', () => {
     const queries = requests(HISTORY).map((r) => r.query);
     assert.ok(queries.some((q) => q.get('take') === '1' && q.getAll('results').join() === '0'), 'the count of all errors');
     assert.ok(queries.some((q) => q.get('take') === '2000' && !q.has('results')), 'the newest actions, all results');
-    assert.equal(requests('/service/rule-evaluation/api/evaluation/runs')[0]!.query.get('take'), '1');
+    assert.equal(requests('/service/rule-enforcement/api/enforcement-run/runs')[0]!.query.get('take'), '1');
   });
 
   it('reports a failing check as failed and still answers the others', async () => {

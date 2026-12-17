@@ -108,7 +108,9 @@ describe('helloid_plan_import', () => {
     assert.equal(entry(planned, '"Contractors" (new)').status, 'note');
     assert.ok(entry(planned, '"Contractors"').details.includes('left out: permission "Nowhere" of "Gone System": not an entitlement here'));
     assert.equal(entry(planned, '"No sales and finance" (overwrite)').status, 'note');
-    assert.deepEqual(planned.skipped, ['file 5.json: not an export file this script knows', 'file 6.json: the file is incomplete']);
+    assert.equal(planned.skipped.length, 2);
+    assert.match(planned.skipped[0], /^file 5\.json: not an export file this script knows \(contents "unknown"; expected one of: .*businessRule/);
+    assert.match(planned.skipped[1], /^file 6\.json: the file is incomplete \(.+\)$/);
     assert.match(planned.overview, /✅ "Employees get Alpha" \(overwrite\)/);
   });
 

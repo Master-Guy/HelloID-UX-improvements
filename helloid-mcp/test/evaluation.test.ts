@@ -81,7 +81,7 @@ afterEach(async () => {
 
 const requests = (path: string) => fake.state.gatewayRequests.filter((r) => r.path === path);
 const PREVIEW = '/service/rule-evaluation/api/evaluation/evaluate/rule/persons';
-const START = '/service/rule-evaluation/api/evaluation/start';
+const START = '/service/rule-enforcement/api/enforcement-run/start';
 
 describe('helloid_evaluate_rule_persons', () => {
   it('previews a stored rule: the rule as HelloID gives it is the body; the stream is parsed (mode read is enough)', async () => {
@@ -126,7 +126,7 @@ describe('helloid_start_evaluation', () => {
     const result = await callOk(client, 'helloid_start_evaluation', { environment: 'training' });
     assert.deepEqual(result, { runId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3', finished: false, run: null, report: null });
     const request = requests(START)[0]!;
-    assert.equal(request.query.get('enforce'), 'false');
+    assert.deepEqual([request.query.get('executeActions'), request.query.get('createResources')], ['false', 'false']);
     assert.equal(request.body, '');
   });
 
@@ -142,7 +142,7 @@ describe('helloid_start_evaluation', () => {
       return { body: JSON.stringify(runId) };
     });
     let polls = 0;
-    fake.route('GET', '/service/rule-evaluation/api/evaluation/runs', () => {
+    fake.route('GET', '/service/rule-enforcement/api/enforcement-run/runs', () => {
       polls++;
       if (polls === 3) data.evaluationRuns[0].endDateUtc = '2026-02-01T00:02:00Z';
       return { body: { pageData: data.evaluationRuns, totalRowCount: data.evaluationRuns.length } };
@@ -157,7 +157,7 @@ describe('helloid_start_evaluation', () => {
       byEntitlementType: { Account: 2, Permission: 1 },
       byOperation: { 1: 2, 2: 1 },
     });
-    assert.equal(requests('/service/rule-evaluation/api/evaluation/runs')[0]?.query.get('take'), '30');
+    assert.equal(requests('/service/rule-enforcement/api/enforcement-run/runs')[0]?.query.get('take'), '30');
     assert.ok(fake.state.gatewayRequests.every((r) => r.query.get('enforce') !== 'true'), 'never enforce=true');
   });
 });
@@ -183,5 +183,35 @@ describe('allowEvaluate false', () => {
   it('still allows the read tools of the runs', async () => {
     const runs = await callOk(client, 'helloid_list_evaluation_runs', { environment: 'locked' });
     assert.equal(runs.total, 2);
+  });
+});
+
+describe('helloid_evaluate_rules_persons', () => {
+  it('gives the count per rule, names only when asked, and reports a missing rule in its row', async () => {
+    const missing = 'ffffffff-0000-4000-8000-000000000000';
+    const counts = await callOk(client, 'helloid_evaluate_rules_persons', { environment: 'training', ruleIds: [IDS.r1, missing] });
+    assert.equal(counts.count, 2);
+    assert.equal(counts.rules[0].total, 3);
+    assert.deepEqual(counts.rules[0].persons, []);
+    assert.equal(counts.rules[1].total, null);
+    assert.match(counts.rules[1].error, /no business rule/);
+    const named = await callOk(client, 'helloid_evaluate_rules_persons', { environment: 'training', ruleIds: [IDS.r1], names: 2 });
+    assert.deepEqual(named.rules[0].persons, ['Anna Example (E001)', 'Bram Sample (E002)']);
+  });
+
+  it('is refused without allowEvaluate', async () => {
+    const result = await callTool(client, 'helloid_evaluate_rules_persons', { environment: 'locked', ruleIds: [IDS.r1] });
+    assert.equal(result.isError, true);
+    assert.match(resultText(result), /allowEvaluate is false/);
+  });
+});
+
+describe('labels of the evaluation report', () => {
+  it('labels operation 3 as Unmanage and origin 7 as Removed from rule; other codes keep null labels', async () => {
+    const { toReportRow } = await import('../src/tools/evaluation.ts');
+    const row = toReportRow({ operation: 3, origins: [7, 4], actionState: 0 });
+    assert.equal(row.operationLabel, 'Unmanage');
+    assert.deepEqual(row.originLabels, ['Removed from rule', null]);
+    assert.equal(toReportRow({ operation: 9, origins: [] }).operationLabel, null);
   });
 });

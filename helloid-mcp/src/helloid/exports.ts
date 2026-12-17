@@ -16,7 +16,7 @@ import {
   maskSourceSystem,
   maskTargetConfiguration,
 } from '../safety.ts';
-import type { HelloIdClient } from './client.ts';
+import type { HelloIdClient, RequestTrace } from './client.ts';
 import { GATEWAY, type QueryValue, TAKE_ALL, withQuery } from './endpoints.ts';
 
 type Any = any;
@@ -62,9 +62,12 @@ export class GatewayReader {
   readonly signal: AbortSignal | undefined;
   private readonly memo: Map<string, Promise<unknown>> | undefined;
 
-  constructor(client: HelloIdClient, options: { signal?: AbortSignal; memo?: boolean } = {}) {
+  readonly trace: RequestTrace | undefined;
+
+  constructor(client: HelloIdClient, options: { signal?: AbortSignal; memo?: boolean; trace?: RequestTrace } = {}) {
     this.client = client;
     this.signal = options.signal;
+    this.trace = options.trace;
     this.memo = options.memo ? new Map() : undefined;
   }
 
@@ -72,7 +75,7 @@ export class GatewayReader {
     const key = withQuery(path, query ?? {});
     const hit = this.memo?.get(key);
     if (hit) return hit as Promise<T>;
-    const promise = this.client.gatewayJson<T>({ path, query, signal: this.signal });
+    const promise = this.client.gatewayJson<T>({ path, query, signal: this.signal, ...(this.trace ? { trace: this.trace } : {}) });
     if (this.memo) {
       this.memo.set(key, promise);
       promise.catch(() => this.memo?.delete(key));
@@ -81,7 +84,7 @@ export class GatewayReader {
   }
 
   post<T = Any>(path: string, body: unknown, query?: Record<string, QueryValue>): Promise<T> {
-    return this.client.gatewayJson<T>({ method: 'POST', path, query, body, signal: this.signal });
+    return this.client.gatewayJson<T>({ method: 'POST', path, query, body, signal: this.signal, ...(this.trace ? { trace: this.trace } : {}) });
   }
 
   /** Throws when the caller cancelled. */

@@ -154,7 +154,7 @@ describe('config', () => {
       auth: { bearerToken: 'x'.repeat(32) },
       chrome: { executablePath: 'C:\\chrome.exe', profileDir: 'C:\\profile', closeAfterLogin: true },
       audit: { dir: 'C:\\audit' },
-      console: { changes: true, refusals: true, errors: true, reads: false, sessions: true },
+      console: { changes: true, refusals: true, errors: true, reads: false, requests: true, sessions: true },
       safety: { readOnly: false },
       environments: {
         t: {
@@ -164,6 +164,7 @@ describe('config', () => {
           allowEvaluate: true,
           allowDelete: true,
           allowRevokingRuleDelete: true,
+          allowBulkDelete: true,
           allowRevokingRulePublish: true,
           allowRetryActions: true,
           allowApproveBlocked: true,

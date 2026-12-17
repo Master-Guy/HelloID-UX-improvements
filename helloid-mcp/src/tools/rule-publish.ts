@@ -25,14 +25,14 @@ export const PLAN_KIND = 'publish-rule';
 export const REMOVED_ENTITLEMENTS = ['revoke', 'unmanaged'] as const;
 export type RemovedEntitlements = (typeof REMOVED_ENTITLEMENTS)[number];
 
-interface Counts {
+export interface Counts {
   current: number;
   added: number;
   removed: number;
 }
 
 /** HelloID's summary of publishing a rule's draft. */
-interface PublishSummary {
+export interface PublishSummary {
   personCounts: Counts;
   entitlementCounts: Counts;
   addedEntitlements: string[] | null;
@@ -44,7 +44,7 @@ const counts = (value: Any): Counts => ({ current: count(value?.current), added:
 const names = (value: unknown): string[] | null => (Array.isArray(value) ? value.map(String) : null);
 
 /** The summary as HelloID gives it, with the counts as numbers (the names as given: null stays null). */
-function toSummary(raw: Any): PublishSummary {
+export function toSummary(raw: Any): PublishSummary {
   return {
     personCounts: counts(raw?.personCounts),
     entitlementCounts: counts(raw?.entitlementCounts),
@@ -53,7 +53,7 @@ function toSummary(raw: Any): PublishSummary {
   };
 }
 
-const after = (c: Counts) => c.current + c.added - c.removed;
+export const after = (c: Counts) => c.current + c.added - c.removed;
 
 /** Whether publishing takes entitlements from persons (entitlements removed, or persons out of scope): then a choice is needed. */
 export const choiceNeeded = (summary: PublishSummary) => summary.entitlementCounts.removed > 0 || summary.personCounts.removed > 0;
@@ -108,7 +108,7 @@ const countsOutput = z.object({
   after: z.number().describe('After publishing: current + added - removed'),
 });
 
-const CHOICE_TEXT =
+export const CHOICE_TEXT =
   '"revoke": at the next enforcement HelloID takes the rule\'s entitlements away from the persons that lose them (entitlements removed from ' +
   'the rule, or persons out of its scope), unless another rule grants them; needs allowRevokingRulePublish. "unmanaged": they keep them, no ' +
   'longer managed by the rule. No default: ask the user.';

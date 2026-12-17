@@ -62,6 +62,11 @@ export const IMPORT_ORDER = [
 ];
 
 /** Whether a file of those has what its import needs. */
+/** What an "incomplete" file of a kind is missing, for the skip message. */
+const REQUIRED_HINT: Record<string, string> = {
+  businessRule: 'needs "rule" as an object with a string "name"',
+};
+
 const SINGLE_VALID: Record<string, (data: Any) => boolean> = {
   targetSystem: () => true,
   sourceSystem: (data) => isPlainObject(data.system) && typeof data.system.displayName === 'string',
@@ -115,8 +120,12 @@ export function classifyFiles(input: InputFile[], env: PlannerEnv): { files: Imp
       const itemType = items.find((t) => t.contents === kind);
       const settingType = settings.find((t) => t.contents === kind);
       const valid = itemType ? itemType.valid(entry) : settingType ? settingType.valid(entry) : SINGLE_VALID[kind ?? '']?.(entry);
-      if (!known) skipped.push(`${entryName}: not an export file this script knows`);
-      else if (!valid) skipped.push(`${entryName}: the file is incomplete`);
+      if (!known)
+        skipped.push(
+          `${entryName}: not an export file this script knows (${kind ? `contents "${kind}"` : 'no "contents" field'}; ` +
+            `expected one of: ${IMPORT_ORDER.join(', ')})`,
+        );
+      else if (!valid) skipped.push(`${entryName}: the file is incomplete (${REQUIRED_HINT[kind!] ?? 'a required field is missing'})`);
       else files.push({ name: entryName, data: entry, kind: kind! });
     }
   }
@@ -377,10 +386,22 @@ export const toDo = (entries: OverviewEntry[]) => entries.filter((e) => ['todo',
  * The run of overwriteAll, in the order of the overview. A failure doesn't stop the others; what
  * needs an item that failed is not done. around(entry, run): runs an entry (for the audit).
  */
-export async function runImport(entries: OverviewEntry[], around: (entry: OverviewEntry, run: () => Promise<string[]>) => Promise<string[]> = (_e, run) => run()) {
+export async function runImport(
+  entries: OverviewEntry[],
+  around: (entry: OverviewEntry, run: () => Promise<string[]>) => Promise<string[]> = (_e, run) => run(),
+  options: { stopOnFailure?: boolean } = {},
+) {
   const work = toDo(entries);
   const failed = new Set<string>();
+  let stopped = false;
+  const notRun = new Set<OverviewEntry>();
   for (const entry of work) {
+    if (stopped) {
+      // (bulk plans: after a failure nothing else is started; the entry keeps its planned status)
+      notRun.add(entry);
+      entry.details = [...entry.details, 'not run: an earlier item failed and this plan stops at the first failure'];
+      continue;
+    }
     const missing = (entry.needs ?? []).filter((name) => failed.has(name));
     if (missing.length) {
       Object.assign(entry, { status: 'failed', details: [`not done: it needs "${missing.join('", "')}", which failed`] });
@@ -394,9 +415,10 @@ export async function runImport(entries: OverviewEntry[], around: (entry: Overvi
     } catch (e: Any) {
       Object.assign(entry, { status: 'failed', details: [String(e?.message ?? e)] });
       if (entry.provides) failed.add(entry.provides);
+      if (options.stopOnFailure) stopped = true;
     }
   }
-  const count = (status: string) => work.filter((e) => e.status === status).length;
+  const count = (status: string) => work.filter((e) => !notRun.has(e) && e.status === status).length;
   return {
     done: count('done') + count('note'),
     withNote: count('note'),
@@ -404,6 +426,7 @@ export async function runImport(entries: OverviewEntry[], around: (entry: Overvi
     finish:
       `Import finished: ${count('done') + count('note')} done (${count('note')} with a note), ` +
       `${count('failed')} failed.` +
+      (stopped ? `\nStopped at the first failure: the items after it were not run (they show their planned status). Items done before it are NOT undone.` : '') +
       (count('failed') ? '\nSee the ❌ lines above.' : '') +
       '\n\nNew items that can be switched on start disabled; business rules are saved as drafts.',
   };

@@ -6,7 +6,7 @@
 // The data is HelloID's own JSON, of many shapes; it is handled as `any`, as the userscript does.
 
 import { randomUUID } from 'node:crypto';
-import { HelloIdHttpError, type HelloIdClient, redactTokens } from '../helloid/client.ts';
+import { HelloIdHttpError, type HelloIdClient, redactTokens, type RequestTrace } from '../helloid/client.ts';
 import { IMPORT_PATHS, TAKE_ALL } from '../helloid/endpoints.ts';
 import { emptiedNote, hasMask, isPlainObject, refuseMasked, restoreMasked, type RestoreOptions, SECRET_MASK, secretsNote, settingSecretKeys } from '../safety.ts';
 
@@ -55,38 +55,84 @@ export interface PlannerEnv {
   onCreated?: (item: CreatedItem) => void;
 }
 
+const withTrace = (trace: RequestTrace | undefined) => (trace ? { trace } : {});
+
+/** The reads that are POSTs (they change nothing), so that they can be remembered like a GET. */
+const READ_ONLY_POSTS = new Set([`${IMPORT_PATHS.rules}/overview`]);
+
+/** A read remembered while `memo` is set (an answer is copied for each caller: planners change what they get). */
+async function remembered(memo: Map<string, Promise<unknown>>, key: string, read: () => Promise<Any>): Promise<Any> {
+  let answer = memo.get(key);
+  if (!answer) {
+    answer = read();
+    memo.set(key, answer);
+    answer.catch(() => memo.delete(key));
+  }
+  return structuredClone(await answer);
+}
+
+/** What a plan keeps for its requests: read at every request, so the call that runs the plan sets them. */
+export interface PlannerHolder {
+  signal: AbortSignal | undefined;
+  /** Timing, logging and progress of the requests of the running call. */
+  trace?: RequestTrace | undefined;
+  /**
+   * While set, a read (GET, and the POSTs that only read) of the same path is done once. Set for
+   * the planning and for the check before an apply (nothing is written then), never while writing.
+   */
+  memo?: Map<string, Promise<unknown>> | undefined;
+}
+
 /**
  * The planners' gateway on an environment's client. The signal is read at every request, so a plan
  * made in one call can run in another (apply) with that call's signal.
  */
-export function clientGateway(client: HelloIdClient, signal: () => AbortSignal | undefined): PlannerGateway {
+export function clientGateway(
+  client: HelloIdClient,
+  signal: () => AbortSignal | undefined,
+  trace: () => RequestTrace | undefined = () => undefined,
+  memo: () => Map<string, Promise<unknown>> | undefined = () => undefined,
+): PlannerGateway {
+  const read = async (path: string) => {
+    try {
+      const response = await client.gateway({ path, signal: signal(), ...withTrace(trace()) });
+      return JSON.parse(response.text);
+    } catch (e) {
+      if (e instanceof HelloIdHttpError) throw new Error(`HelloID answered ${e.status} for ${path}`);
+      throw e;
+    }
+  };
+  const send = async (path: string, method: string, body?: unknown): Promise<Any> => {
+    refuseMasked(body, `${method} ${path}`);
+    let text: string;
+    try {
+      text = (await client.gateway({ method, path, body, signal: signal(), ...withTrace(trace()) })).text;
+    } catch (e) {
+      if (e instanceof HelloIdHttpError) {
+        const detail = redactTokens(e.body).slice(0, 300);
+        throw new Error(`HelloID answered ${e.status} for ${method} ${path}` + (detail ? `\n${detail}` : ''));
+      }
+      throw e;
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  };
   return {
     async fetch(path) {
-      try {
-        const response = await client.gateway({ path, signal: signal() });
-        return JSON.parse(response.text);
-      } catch (e) {
-        if (e instanceof HelloIdHttpError) throw new Error(`HelloID answered ${e.status} for ${path}`);
-        throw e;
-      }
+      const memory = memo();
+      return memory ? remembered(memory, `GET ${path}`, () => read(path)) : read(path);
     },
     async send(path, method, body) {
-      refuseMasked(body, `${method} ${path}`);
-      let text: string;
-      try {
-        text = (await client.gateway({ method, path, body, signal: signal() })).text;
-      } catch (e) {
-        if (e instanceof HelloIdHttpError) {
-          const detail = redactTokens(e.body).slice(0, 300);
-          throw new Error(`HelloID answered ${e.status} for ${method} ${path}` + (detail ? `\n${detail}` : ''));
-        }
-        throw e;
+      const memory = memo();
+      if (memory && method === 'POST' && READ_ONLY_POSTS.has(path)) {
+        return remembered(memory, `POST ${path} ${JSON.stringify(body ?? null)}`, () => send(path, method, body));
       }
-      try {
-        return JSON.parse(text);
-      } catch {
-        return text;
-      }
+      // (a write: what was read before is not what is there now)
+      memory?.clear();
+      return send(path, method, body);
     },
   };
 }

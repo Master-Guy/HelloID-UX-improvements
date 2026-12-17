@@ -138,8 +138,8 @@ export function installFixtures(fake: FakeHelloId, data: Fixture = loadFixture()
     return ok({ exceededTotalRowCountLimit: false, pageData: paged(r, rows), totalRowCount: rows.length });
   });
   // Evaluation
-  route('GET', '/service/rule-evaluation/api/evaluation/runs', (r) => ok({ pageData: paged(r, data.evaluationRuns), totalRowCount: data.evaluationRuns.length }));
-  const report = exact('/service/rule-enforcement/api/evaluation-report/(ID)');
+  route('GET', '/service/rule-enforcement/api/enforcement-run/runs', (r) => ok({ pageData: paged(r, data.evaluationRuns), totalRowCount: data.evaluationRuns.length }));
+  const report = exact('/service/rule-enforcement/api/enforcement-run-report/(ID)');
   route('GET', report, (r) => {
     const rows = data.evaluationReport.filter((row: any) => row.runId === idOf(r, report));
     return ok({ exceededTotalRowCountLimit: false, pageData: paged(r, rows), totalRowCount: rows.length });

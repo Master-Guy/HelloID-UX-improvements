@@ -5,6 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { mapLimit, READ_CONCURRENCY } from '../concurrency.ts';
 import type { AuditChange } from '../audit.ts';
 import { changedScriptFindings, isPowerShellSystem, scriptWarningLines, variantOf } from '../changes/dryrun-check.ts';
 import { localTimeZone } from '../helloid/exports.ts';
@@ -20,15 +21,17 @@ import {
   makeEnv,
   type OverviewEntry,
   type PlannerEnv,
+  type PlannerHolder,
   sameJson,
   sameText,
   type Touch,
 } from '../planners/common.ts';
+import { detailInput } from './bulk.ts';
 import { classifyFiles, type InputFile, OVERVIEW_INTRO, overviewText, planImport, runImport, toDo } from '../planners/index.ts';
 import { CONNECTOR_EXPORTS } from '../planners/target-systems.ts';
 import { fingerprint } from '../safety.ts';
 import type { AppContext } from './context.ts';
-import { defineTool, type ResolvedEnvironment, type ToolGroup } from './helpers.ts';
+import { callTrace, defineTool, type ResolvedEnvironment, type ToolGroup } from './helpers.ts';
 
 export const PLAN_KIND = 'import';
 
@@ -36,18 +39,20 @@ export const PLAN_KIND = 'import';
 export interface ImportPlanData {
   env: PlannerEnv;
   /** The signal of the call that runs the plan (read by every request). */
-  holder: { signal: AbortSignal | undefined };
+  holder: PlannerHolder;
   entries: OverviewEntry[];
   /**
    * helloid_plan_edit: the item as the plan will write it (its export with the changes, secrets
    * masked), so the dry-run tools can run a planned script before it is applied.
    */
   edited?: { kind: string; id: string | null; doc: unknown };
+  /** helloid_plan_bulk_edit: apply stops at the first failure (nothing after it is started). */
+  stopOnFailure?: boolean;
 }
 
 /** A PlannerEnv on an environment's client; the signal comes from the holder. */
-export function plannerEnv(environment: ResolvedEnvironment, context: AppContext, holder: { signal: AbortSignal | undefined }, overrides: Partial<PlannerEnv> = {}) {
-  return makeEnv(clientGateway(environment.client, () => holder.signal), environment.config.baseUrl, localTimeZone(), { now: context.now, ...overrides });
+export function plannerEnv(environment: ResolvedEnvironment, context: AppContext, holder: PlannerHolder, overrides: Partial<PlannerEnv> = {}) {
+  return makeEnv(clientGateway(environment.client, () => holder.signal, () => holder.trace, () => holder.memo), environment.config.baseUrl, localTimeZone(), { now: context.now, ...overrides });
 }
 
 const createdOutput = z.object({
@@ -90,6 +95,22 @@ export const entryRow = (e: OverviewEntry) => ({
   warnings: e.warnings ?? [],
 });
 
+const needsAttention = (e: OverviewEntry) => e.status === 'note' || e.status === 'skip' || e.status === 'failed';
+
+/** The entry for detail 'short': its details only when something needs attention (a note, a refusal, a failure). */
+export const entryRowShort = (e: OverviewEntry) => ({ ...entryRow(e), details: needsAttention(e) ? e.details : [] });
+
+/** The overview for detail 'short': one line per entry, and the reasons of the entries that need attention. */
+export function shortOverview(entries: OverviewEntry[], finish?: string): string {
+  const lines = entries.map(
+    (e) =>
+      `  ${e.status}: ${e.group} ${e.label}` +
+      (needsAttention(e) ? e.details.map((d) => `\n      ${d}`).join('') : '') +
+      (e.warnings ?? []).map((w) => `\n      ⚠️ ${w}`).join(''),
+  );
+  return `${lines.join('\n')}${finish ? `\n\n${finish}` : ''}`;
+}
+
 export const choiceOutput = z.object({
   key: z.string().describe('The key to use in answers'),
   section: z.string(),
@@ -124,12 +145,10 @@ function auditFiles(args: Record<string, unknown>): unknown {
 
 /** Reads what entries touch, once per key. */
 export async function readTouches(env: PlannerEnv, touches: Touch[]): Promise<Record<string, unknown>> {
-  const items: Record<string, unknown> = {};
-  for (const touch of touches) {
-    if (touch.key in items) continue;
-    items[touch.key] = await touch.read(env);
-  }
-  return items;
+  const unique = [...new Map(touches.map((touch) => [touch.key, touch])).values()];
+  // (a few at a time; the items are only read)
+  const read = await mapLimit(unique, READ_CONCURRENCY, async (touch) => [touch.key, await touch.read(env)] as const);
+  return Object.fromEntries(read);
 }
 
 export const touchesOf = (entries: OverviewEntry[]) => toDo(entries).flatMap((e) => e.touches ?? []);
@@ -197,7 +216,7 @@ export async function planFilesInto(options: {
   sessionId: string | undefined;
   context: AppContext;
   env: PlannerEnv;
-  holder: { signal: AbortSignal | undefined };
+  holder: PlannerHolder;
   files: ImportFile[];
   kinds: string[];
   answers: Answers;
@@ -208,6 +227,11 @@ export async function planFilesInto(options: {
   checkScripts?: boolean;
   /** helloid_plan_edit: the changed item, kept with the plan for the dry-run tools. */
   edited?: ImportPlanData['edited'];
+  /**
+   * helloid_plan_bulk_edit: all or nothing. An entry that will not be done (skip) means no plan at all
+   * (planId null, the skipped entries are in the outcome), and the apply stops at the first failure.
+   */
+  strict?: boolean;
 }): Promise<ImportPlanOutcome> {
   const { environment, context, env, holder, answers } = options;
   const { entries, decisions } = await planImport(env, { files: options.files, kinds: options.kinds }, answers);
@@ -229,14 +253,17 @@ export async function planFilesInto(options: {
     (options.closing ?? '');
   const base = { entries: entries.map(entryRow), choices: open.map(choiceRow), overview, toDo: toDo(entries).length, open };
   if (open.length || !toDo(entries).length) return { planId: null, expiresAt: null, ...base };
+  if (options.strict && entries.some((e) => e.status === 'skip')) return { planId: null, expiresAt: null, ...base };
   const items = await readTouches(env, touchesOf(entries));
   holder.signal = undefined;
+  holder.trace = undefined;
+  holder.memo = undefined;
   const plan = context.plans.create<ImportPlanData>({
     environment: environment.name,
     sessionId: options.sessionId,
     kind: PLAN_KIND,
     items,
-    data: { env, holder, entries, ...(options.edited ? { edited: options.edited } : {}) },
+    data: { env, holder, entries, ...(options.edited ? { edited: options.edited } : {}), ...(options.strict ? { stopOnFailure: true } : {}) },
   });
   return { planId: plan.id, expiresAt: new Date(plan.expiresAt).toISOString(), ...base };
 }
@@ -253,7 +280,18 @@ export const planImportTool = defineTool({
     'same or skip, with the changes, notes and reasons) and a plan ID for helloid_apply_plan (valid 30 minutes, this MCP ' +
     'session only). When the import has special cases that need a choice and answers does not have them all, it returns ' +
     'those choices (key, options, default) and no plan ID: ask the user, or pass the defaults explicitly, and plan again. ' +
-    'Needs mode "plan" or "write".',
+    'Needs mode "plan" or "write". ' +
+    'FILE SHAPE: every file is an object with a "contents" field that names its kind (a file without it is skipped as ' +
+    '"not an export file this script knows"). Easiest: take a file from the export tools and edit it. ' +
+    'Business rule: {"contents":"businessRule","name":"Rule name","rule":{"name":"Rule name" (required),"description":"",' +
+    '"categories":[],"condition":{...as exported, e.g. titleCondition.titles[], departmentCondition.departments[] with ' +
+    '"source":{"systemId","displayName","identificationKey"}},"entitlements":[{"entitlementId","systemIdentifier" (target ' +
+    'system GUID),"type":"Account"|"AccountAccess"|"Permission" (a string),"displayName","permissionDefinitionDisplayName"|null}]},' +
+    '"systems":[{"systemId":<each systemIdentifier used>,"displayName":"target system name"}]}. ' +
+    'Entitlements are found by entitlementId, else by system + type + displayName; "systems" lets another environment find ' +
+    'the system by name (without it, entitlements there fail as "not an entitlement here"). The rule is saved as a draft ' +
+    '(condition, entitlements); name, description and categories apply right away. Other contents values: targetSystem ' +
+    '(no "contents": has "configuration" and "templateIdentifier"), toxicPolicy, customEvent, schedule, notifications, backups.',
   access: 'plan',
   environment: true,
   input: {
@@ -261,7 +299,9 @@ export const planImportTool = defineTool({
       .array(
         z.object({
           name: z.string().optional().describe('The file name (for messages)'),
-          content: z.unknown().describe('The export file: its JSON, or its text'),
+          content: z
+            .unknown()
+            .describe('The export file, as a JSON object or as its JSON text (both work). It must have a "contents" field, e.g. "businessRule"; see the tool description for the shape.'),
         }),
       )
       .min(1)
@@ -282,7 +322,7 @@ export const planImportTool = defineTool({
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   auditArguments: auditFiles,
   async handler(call, context) {
-    const holder = { signal: call.signal as AbortSignal | undefined };
+    const holder: PlannerHolder = { signal: call.signal as AbortSignal | undefined, trace: callTrace(context, call, 'helloid_plan_import').trace, memo: new Map() };
     const env = plannerEnv(call.environment, context, holder);
     const input: InputFile[] = call.args.files.map((f, i) => ({ name: f.name ?? `file ${i + 1}`, content: f.content }));
     const { files, skipped, kinds } = classifyFiles(input, env);
@@ -344,12 +384,12 @@ export const applyPlanTool = defineTool({
   description:
     'Runs a plan of helloid_plan_import: WRITES to HelloID. First reads the items the plan touches again and refuses when ' +
     'any changed since the plan ("plan again"). Then runs the items in the userscript\'s order; a failure does not stop ' +
-    'the others, but what needs an item that failed is not done. A plan runs at most once, only in the MCP session that ' +
+    'the others, but what needs an item that failed is not done (a plan of helloid_plan_bulk_edit is the exception: it stops at the first failure and starts nothing after it; HelloID has no rollback, so items done before the failure stay done). A plan runs at most once, only in the MCP session that ' +
     'made it, within 30 minutes. Returns per item what was done. Every changed item is written to the audit log as it ' +
     'was before and after (secrets masked). Needs mode "write".',
   access: 'write',
   environment: true,
-  input: { planId: z.string().min(1).describe('The plan ID from helloid_plan_import') },
+  input: { planId: z.string().min(1).describe('The plan ID from helloid_plan_import'), detail: detailInput },
   output: {
     entries: z.array(entryOutput),
     done: z.number(),
@@ -363,10 +403,22 @@ export const applyPlanTool = defineTool({
       const plan = context.plans.get<ImportPlanData>(call.args.planId, { environment: environment.name, sessionId: call.sessionId, kind: PLAN_KIND });
       const { env, holder, entries } = plan.data;
       holder.signal = call.signal;
+      const { trace, say } = callTrace(context, call, 'helloid_apply_plan');
+      holder.trace = trace;
       try {
-        context.plans.verify(plan, await readTouches(env, touchesOf(entries)));
+        say('checking that nothing changed since the plan');
+        // (nothing is written yet: a list read for one item is the same for the others)
+        holder.memo = new Map();
+        try {
+          context.plans.verify(plan, await readTouches(env, touchesOf(entries)));
+        } finally {
+          holder.memo = undefined;
+        }
         context.plans.markApplied(plan);
+        const total = toDo(entries).length;
+        let running = 0;
         const result = await runImport(entries, async (entry, run) => {
+          say(`item ${++running} of ${total}: ${entry.label}`);
           // (the items the entry makes, with their new IDs)
           const created: CreatedItem[] = [];
           env.onCreated = (item) => created.push(item);
@@ -395,7 +447,7 @@ export const applyPlanTool = defineTool({
             await record();
             throw e;
           }
-        });
+        }, { stopOnFailure: plan.data.stopOnFailure === true });
         env.onCreated = undefined;
         // The new IDs on the entries' lines and in the summary, so they can be used right away
         const made = entries.flatMap((e) => e.created ?? []);
@@ -403,14 +455,16 @@ export const applyPlanTool = defineTool({
           for (const item of entry.created ?? []) entry.details.push(`new ${item.kind}${item.name ? ` "${item.name}"` : ''}: ID ${item.id}`);
         }
         const madeText = made.length ? ` New IDs: ${made.map((m) => `${m.kind} ${m.name ? `"${m.name}" ` : ''}${m.id}`).join(', ')}.` : '';
-        const overview = overviewText(OVERVIEW_INTRO, entries, result.finish);
+        const short = call.args.detail === 'short';
+        const overview = short ? shortOverview(entries, result.finish) : overviewText(OVERVIEW_INTRO, entries, result.finish);
         return {
           summary: result.finish.split('\n')[0]! + madeText,
           content: [{ type: 'text', text: overview }],
-          structured: { entries: entries.map(entryRow), done: result.done, failed: result.failed, overview },
+          structured: { entries: entries.map(short ? entryRowShort : entryRow), done: result.done, failed: result.failed, overview },
         };
       } finally {
         holder.signal = undefined;
+        holder.trace = undefined;
         env.onCreated = undefined;
       }
     });
