@@ -109,7 +109,7 @@ describe('target systems', () => {
   });
 
   it('gets a PowerShell system as the userscript\'s export collects it, secrets masked', async () => {
-    const result = await callTool(client, 'helloid_get_target_system', { environment: 'training', systemId: IDS.alpha });
+    const result = await callTool(client, 'helloid_get_target_system', { environment: 'training', systemId: IDS.alpha, include: ['scripts', 'permissionScripts', 'defaultScripts', 'rules', 'notifications', 'usedBy'] });
     assert.notEqual(result.isError, true, resultText(result));
     const { system, systemsDependingOn } = result.structuredContent as any;
     assert.equal(system.secretsIncluded, false);
@@ -159,7 +159,7 @@ describe('target systems', () => {
   });
 
   it('masks the settings of a built-in type and lists them as secrets', async () => {
-    const { system, systemsDependingOn, entitlementTypes } = await callOk(client, 'helloid_get_target_system', { environment: 'training', systemId: IDS.beta });
+    const { system, systemsDependingOn, entitlementTypes } = await callOk(client, 'helloid_get_target_system', { environment: 'training', systemId: IDS.beta, include: ['scripts', 'permissionScripts', 'defaultScripts', 'rules', 'notifications', 'usedBy'] });
     assert.deepEqual(entitlementTypes.map((t: any) => [t.code, t.type, t.label]), [[1, 'Account', 'Account'], [2, 'AccountAccess', 'Account Access'], [3, 'Permission', 'Permission']]);
     assert.equal(system.configuration.clientSecret, '***');
     assert.equal(system.configuration.exchangeConfiguration.password, '***');
@@ -171,6 +171,21 @@ describe('target systems', () => {
     assert.deepEqual(systemsDependingOn, [{ systemId: IDS.alpha, displayName: 'Alpha Directory' }]);
     assert.deepEqual(system.usedBy.map((u: any) => [u.displayName, u.dependsOnThisSystem]), [['Alpha Directory', true]]);
     assertNoSecrets(system);
+  });
+
+  it('gives an overview by default: scripts and rules not in full, nothing that refers to it read', async () => {
+    const seen = () => fake.state.gatewayRequests.filter((r) => /\/notifications|\/business-rules\//.test(r.path)).length;
+    const before = seen();
+    const { system } = await callOk(client, 'helloid_get_target_system', { environment: 'training', systemId: IDS.alpha });
+    assert.equal(seen(), before);
+    assert.equal(system.defaultScripts, undefined);
+    assert.equal(system.rules, undefined);
+    assert.equal(system.usedBy, undefined);
+    assert.equal(system.notifications, undefined);
+    assert.equal(system.ruleCount, 2);
+    assert.equal(system.ruleList, undefined);
+    const listed = await callOk(client, 'helloid_get_target_system', { environment: 'training', systemId: IDS.alpha, include: ['ruleList'] });
+    assert.deepEqual(listed.system.ruleList.map((r: any) => Object.keys(r)), [['ruleId', 'ruleName'], ['ruleId', 'ruleName']]);
   });
 
   it('says which optional part could not be read', async () => {

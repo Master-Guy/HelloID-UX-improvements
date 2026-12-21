@@ -17,7 +17,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   checkDryRun,
-  DRYRUN_LIMITATIONS,
   DRYRUN_RULE,
   type DryRunFinding,
   isPowerShellSystem,
@@ -353,7 +352,8 @@ const checkedSystemOutput = z.object({
   displayName: z.string().nullable(),
   templateIdentifier: z.string().nullable(),
   checked: z.number().describe('Scripts checked (not empty)'),
-  notSet: z.array(z.string()).describe('Script slots that are not set (empty, e.g. an unused updatePermissionScript): not checked and not a problem'),
+  notSetCount: z.number().describe('The number of empty script slots'),
+  notSet: z.array(z.string()).optional().describe('Only with listNotSet: script slots that are not set (empty, e.g. an unused updatePermissionScript): not checked and not a problem'),
   scripts: z
     .array(
       z.object({
@@ -374,9 +374,10 @@ export const checkScripts = defineTool({
     `Runs the static DryRun check on every PowerShell script of the target systems: account scripts, permission scripts (retrieve, grant, ` +
     `revoke, update, sub-permission, import), resource scripts and the uniqueness script. ${DRYRUN_RULE} Lists the findings per ` +
     'environment, system and script with line numbers. Empty script slots (e.g. an unused updatePermissionScript or uniqueness ' +
-    'script) are listed as notSet: not a problem, not counted (only the dry-run tools refuse to run an empty script). ' +
+    'script) are counted in notSetCount (listNotSet names them): not a problem, not counted (only the dry-run tools refuse to run an empty script). ' +
     'dryrun-override (the script changes DryRun, or a variable that stands for it), unguarded-write (a writing call outside a dry-run ' +
-    'check), plus the limitations of a static check (it can miss dynamic code and flag writes that are guarded in an unusual way). ' +
+    'check). Only systems with findings or that could not be read are listed (systemId or listNotSet: true lists them too); ' +
+    'systemsChecked counts all. A static check: it can miss dynamic code and flag writes that are guarded in an unusual way, so no findings is not proof. ' +
     'environments: default every logged-in one; systemId: one system. Reads the scripts only; never returns configuration values. ' +
     'Changes nothing. Works in every mode.',
   access: 'none',
@@ -384,13 +385,12 @@ export const checkScripts = defineTool({
   input: {
     environments: z.array(z.string().min(1)).optional().describe('The environments to check (default: every logged-in one)'),
     systemId: z.string().optional().describe('Only this target system'),
+    listNotSet: z.boolean().default(false).describe('Also name the empty script slots (default: only their number)'),
   },
   output: {
-    environments: z.array(z.object({ environment: z.string(), systems: z.array(checkedSystemOutput) })),
+    environments: z.array(z.object({ environment: z.string(), systemsChecked: z.number(), scriptsChecked: z.number(), systems: z.array(checkedSystemOutput) })),
     unavailable: z.array(z.object({ environment: z.string(), reason: z.string() })).describe('Environments that could not be read'),
     findings: z.number().describe('The number of findings in all'),
-    rule: z.string(),
-    limitations: z.string(),
   },
   annotations: readAnnotations,
   async handler(call, context) {
@@ -402,6 +402,7 @@ export const checkScripts = defineTool({
       let environment: ResolvedEnvironment;
       try {
         environment = environmentWithAccess(context, name, 'read');
+        await environment.client.ensureSession();
         const state = environment.session.state;
         if (state !== 'logged-in') {
           unavailable.push({ environment: name, reason: state === 'expired' ? 'the session has expired: helloid_login' : 'not logged in: helloid_login' });
@@ -424,10 +425,11 @@ export const checkScripts = defineTool({
             const scripts = filled
               .map((r) => ({ name: r.name, path: r.path, unused: r.unused, findings: checkDryRun(r.script, { variant }).findings }))
               .filter((r) => r.findings.length);
-            return { ...row, checked: filled.length, notSet: refs.filter((r) => !filled.includes(r)).map((r) => r.name), scripts, couldNotRead: null };
+            const notSet = refs.filter((r) => !filled.includes(r)).map((r) => r.name);
+            return { ...row, checked: filled.length, notSetCount: notSet.length, ...(call.args.listNotSet ? { notSet } : {}), scripts, couldNotRead: null };
           } catch (error) {
             call.signal.throwIfAborted();
-            return { ...row, checked: 0, notSet: [], scripts: [], couldNotRead: errorMessage(error) };
+            return { ...row, checked: 0, notSetCount: 0, scripts: [], couldNotRead: errorMessage(error) };
           }
         });
         results.push({ environment: name, systems: checked });
@@ -446,7 +448,16 @@ export const checkScripts = defineTool({
         `${findings} finding(s) in ${withFindings.length} script(s) of ${systemCount} PowerShell target system(s) in ${results.map((r) => r.environment).join(', ') || 'no environment'}` +
         `${unavailable.length ? `; not read: ${unavailable.map((u) => u.environment).join(', ')}` : ''}.` +
         (withFindings.length ? ` Scripts with findings: ${withFindings.slice(0, 20).join('; ')}${withFindings.length > 20 ? '; ...' : ''}.` : ''),
-      structured: { environments: results, unavailable, findings, rule: DRYRUN_RULE, limitations: DRYRUN_LIMITATIONS },
+      structured: {
+        environments: results.map(({ environment, systems }) => ({
+          environment,
+          systemsChecked: systems.length,
+          scriptsChecked: systems.reduce((n, s) => n + s.checked, 0),
+          systems: call.args.systemId || call.args.listNotSet ? systems : systems.filter((s) => s.scripts.length || s.couldNotRead !== null),
+        })),
+        unavailable,
+        findings,
+      },
     };
   },
 });

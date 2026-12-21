@@ -367,7 +367,7 @@ describe('a planned script (helloid_plan_edit + planId)', () => {
     const toxic = await callOk(client, 'helloid_plan_edit', env({ kind: 'toxicCombination', id: IDS.tx1, changes: { set: [{ path: 'policy.enabled', value: false }] } }));
     await refused('helloid_dryrun_account_action', env({ systemId: IDS.alpha, personId: IDS.anna, action: 'Create', planId: toxic.planId }), /changes a toxicCombination/);
     // A plan of helloid_plan_import has no planned scripts
-    const exported = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha }));
+    const exported = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha, include: ['scripts', 'permissionScripts', 'defaultScripts', 'rules', 'notifications', 'usedBy'] }));
     exported.system.configuration.description = 'changed by an import';
     const imported = await callOk(client, 'helloid_plan_import', env({ files: [{ name: 'alpha.json', content: exported.system }] }));
     assert.ok(imported.planId, imported.overview);
@@ -462,7 +462,7 @@ describe('helloid_dryrun_uniqueness', () => {
 
 describe('helloid_check_scripts', () => {
   it('every script of every PowerShell system, findings with line numbers, empty ones apart', async () => {
-    const result = await ok('helloid_check_scripts', {});
+    const result = await ok('helloid_check_scripts', { listNotSet: true });
     const out = result.structuredContent as any;
     assert.deepEqual(out.environments.map((e: any) => e.environment), ['training', 'reader', 'locked']);
     const alpha = out.environments[0].systems.find((s: any) => s.systemId === IDS.alpha);
@@ -478,8 +478,7 @@ describe('helloid_check_scripts', () => {
     );
     assert.equal(alpha.scripts[0].path, 'configuration.scripts.accountUpdate');
     assert.equal(out.findings, 12);
-    assert.match(out.limitations, /static check/);
-    assert.match(out.rule, /must be inside a dry-run check/);
+    assert.equal(out.environments[0].systemsChecked, 1);
     assert.match(resultText(result), /12 finding\(s\) in 9 script\(s\)/);
   });
 
@@ -493,7 +492,7 @@ describe('helloid_check_scripts', () => {
 
 describe('DryRun warnings in import plans', () => {
   it('a changed script of a planned target system: the entry\'s warnings; unchanged scripts are not repeated', async () => {
-    const exported = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha }));
+    const exported = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha, include: ['scripts', 'permissionScripts', 'defaultScripts', 'rules', 'notifications', 'usedBy'] }));
     exported.system.configuration.scripts.accountCreate = 'Set-ExampleUser -Identity $actionContext.References.Account';
     const planned = await callOk(client, 'helloid_plan_import', env({ files: [{ name: 'alpha.json', content: exported.system }] }));
     assert.ok(planned.planId, planned.overview);
@@ -508,8 +507,16 @@ describe('DryRun warnings in import plans', () => {
     assert.equal(alphaConfig().scripts.accountCreate, 'Set-ExampleUser -Identity $actionContext.References.Account');
   });
 
+  it('an overview has no script texts and is refused as an import file', async () => {
+    const { system } = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha }));
+    assert.equal(system.scriptsLeftOut, true);
+    assert.match(system.configuration.scripts.accountCreate, /^\(script left out: \d+ line\(s\)\)$/);
+    const planned = await callTool(client, 'helloid_plan_import', env({ files: [{ name: 'alpha.json', content: system }] }));
+    assert.match(resultText(planned), /script texts were left out/);
+  });
+
   it('a new system: every script is checked', async () => {
-    const exported = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha }));
+    const exported = await callOk(client, 'helloid_get_target_system', env({ systemId: IDS.alpha, include: ['scripts', 'permissionScripts', 'defaultScripts', 'rules', 'notifications', 'usedBy'] }));
     const file = { ...exported.system, systemId: 'c9000000-0000-4000-8000-000000000001', displayName: 'Alpha Copy' };
     file.configuration = { ...file.configuration, systemId: file.systemId, displayName: 'Alpha Copy' };
     const planned = await callOk(client, 'helloid_plan_import', env({ files: [{ name: 'copy.json', content: file }] }));

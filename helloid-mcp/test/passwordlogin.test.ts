@@ -176,6 +176,17 @@ describe('login with login.password through the server', () => {
     assert.ok(result);
   });
 
+  it('a tool of several environments logs in by itself for a named one', async () => {
+    const client = await server.connect();
+    await callTool(client, 'helloid_logout', { environment: 'training' });
+    const before = posts.length;
+    await callTool(client, 'helloid_check_scripts', { environments: ['training'] });
+    assert.equal(posts.length, before + 1);
+    await callTool(client, 'helloid_logout', { environment: 'training' });
+    await callTool(client, 'helloid_search_configuration', { query: 'x', environments: ['training'], kinds: ['customEvent'] });
+    assert.equal(posts.length, before + 2);
+  });
+
   it('never writes the password to the audit or a result', async () => {
     const client = await server.connect();
     const status = await callTool(client, 'helloid_list_environments');

@@ -97,6 +97,8 @@ export class ItemReader {
 /** ownOnly (target systems): the system itself, without its business rules, notifications and users. */
 export interface ReadOptions {
   ownOnly?: boolean;
+  /** For an edit of those settings: without what no import reads. */
+  forEdit?: boolean;
 }
 
 export interface KindDef {

@@ -238,7 +238,7 @@ export const evaluateRulePersons = defineTool({
     'given in the call (rule, unsaved: the rule JSON as helloid_get_business_rule gives it, changed). Uses HelloID\'s own ' +
     'preview; changes nothing in HelloID. Needs allowEvaluate for the environment (any mode). total is always the full ' +
     `number of persons. For the full list, call again with offset = nextOffset (limit up to ${MAX_LIMIT}) until ` +
-    'nextOffset is null.',
+    'nextOffset is null. For more than one stored rule use helloid_evaluate_rules_persons (one call).',
   access: 'evaluate',
   environment: true,
   input: {
@@ -324,8 +324,8 @@ export const evaluateRulesPersons = defineTool({
         ruleId: z.string(),
         name: z.string().nullable(),
         total: z.number().nullable().describe('The number of persons the rule would match; null when the preview failed'),
-        persons: z.array(z.string()).describe('The first names (as many as names asked for)'),
-        error: z.string().nullable(),
+        persons: z.array(z.string()).optional().describe('The first names; only with names > 0'),
+        error: z.string().optional().describe('Why the preview failed'),
       }),
     ),
   },
@@ -349,15 +349,14 @@ export const evaluateRulesPersons = defineTool({
           ruleId,
           name: typeof body?.name === 'string' ? body.name : null,
           total: parsed.totalRowCount ?? parsed.persons.length,
-          persons: parsed.persons.slice(0, names),
-          error: null,
+          ...(names > 0 ? { persons: parsed.persons.slice(0, names) } : {}),
         };
       } catch (error) {
         const status = (error as { status?: number }).status;
-        return { ruleId, name: null, total: null, persons: [], error: status === 404 ? `there is no business rule '${ruleId}'` : (error as Error).message };
+        return { ruleId, name: null, total: null, error: status === 404 ? `there is no business rule '${ruleId}'` : (error as Error).message };
       }
     });
-    const failed = rules.filter((r) => r.error !== null).length;
+    const failed = rules.filter((r) => 'error' in r).length;
     return {
       summary: `${rules.length - failed} of ${rules.length} rule(s) previewed${failed ? `, ${failed} failed (see error)` : ''}.`,
       structured: { count: rules.length, rules },

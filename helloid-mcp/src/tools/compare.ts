@@ -1,6 +1,7 @@
 // helloid_compare and helloid_search_configuration: read-only tools over the exports of one or more
 // environments (secrets masked, as the helloid_get_* tools give them).
 
+import { cached } from './search-cache.ts';
 import { z } from 'zod';
 import { compareValues, COMPARE_NOTE, type Difference, idNames, normalizeForCompare } from '../changes/compare.ts';
 import { canonicalKind, CANONICAL_KINDS, type CanonicalKind, ITEM_KINDS, type ItemKind, ItemReader, KINDS } from '../changes/kinds.ts';
@@ -38,6 +39,8 @@ async function environmentsToRead(context: AppContext, names: string[] | undefin
   for (const name of wanted) {
     try {
       const environment = environmentWithAccess(context, name, 'read');
+      // With login.password: logged in by itself, as for a tool of one environment
+      await environment.client.ensureSession();
       const state = environment.session.state;
       if (state !== 'logged-in') unavailable.push({ environment: name, reason: state === 'expired' ? 'the session has expired: helloid_login' : 'not logged in: helloid_login' });
       else {
@@ -221,10 +224,10 @@ const matchOutput = z.object({
   id: z.string().nullable(),
   name: z.string().nullable(),
   path: z.string().describe('Where (an edit path)'),
-  line: z.number().nullable().describe('The line number in a text of several lines (1-based); null for a one-line value'),
+  line: z.number().optional().describe('The line number (1-based); only in a text of several lines'),
   text: z.string().describe('The matching line (trimmed, at most 300 characters)'),
-  before: z.string().nullable().describe('The line before (texts of several lines)'),
-  after: z.string().nullable().describe('The line after'),
+  before: z.string().optional().describe('The line before (texts of several lines)'),
+  after: z.string().optional().describe('The line after'),
 });
 
 /** Keys of the export header: not searched. */
@@ -289,7 +292,7 @@ function searchDefinition() {
       'notifications, custom events, business rules, toxic combinations, schedules and the settings pages. Plain text, case-insensitive ' +
       'by default (caseSensitive: true to match case); regex: true for a regular expression. Secret values are never searched or ' +
       'returned. Per match: environment, kind, item ID and name, path (an edit path), the line number in a text of several lines, the ' +
-      'line, and the lines before and after. environments: default every logged-in one; kinds: default all. In pages (offset, limit). ' +
+      'line (surrounding: true adds the lines before and after); result: "items" gives only the items that match, with their number of matches (paths: true names the paths). pathFilter limits to some paths; missing: true lists what does not match (e.g. account scripts without a text). A target system\'s rules and notifications are searched as their own kinds. What was read is kept for 60 seconds (cleared by any change made with this server). environments: default every logged-in one; kinds: default all. In pages (offset, limit). ' +
       'Reading every export takes a while for many environments. Changes nothing. Works in every mode.',
     access: 'none' as const,
     environment: false as const,
@@ -299,6 +302,11 @@ function searchDefinition() {
       caseSensitive: z.boolean().default(false),
       environments: z.array(z.string().min(1)).optional().describe('Default: every logged-in environment'),
       kinds: z.array(kindInput).optional().describe('Default: every kind'),
+      result: z.enum(['lines', 'items']).default('lines').describe('lines: every match. items: per item that matches its number of matches and paths (much smaller; total and offset count items)'),
+      paths: z.boolean().default(false).describe('With result "items": also name the paths that match (large when there are many matches)'),
+      pathFilter: z.array(z.string().min(1)).optional().describe('Only these paths; * matches anything, e.g. ["configuration.scripts.*"] (the account scripts of target systems)'),
+      missing: z.boolean().default(false).describe('What does NOT match, as items: without pathFilter the items with no match at all; with it, per item the number (paths: true: names) of the texts at those paths without a match'),
+      surrounding: z.boolean().default(false).describe('Also give the line before and after each match'),
       ...pagingInput,
     },
     output: {
@@ -306,6 +314,10 @@ function searchDefinition() {
       offset: z.number(),
       limit: z.number(),
       matches: z.array(matchOutput),
+      items: z
+        .array(z.object({ environment: z.string(), kind: z.string(), id: z.string().nullable(), name: z.string().nullable(), count: z.number(), paths: z.array(z.string()).optional() }))
+        .optional()
+        .describe('With result "items"'),
       searched: z.array(z.object({ environment: z.string(), items: z.number() })).describe('Per environment, the number of items searched'),
       unavailable: z.array(unavailableOutput),
       errors: z.array(z.object({ environment: z.string(), kind: z.string(), item: z.string().nullable(), error: z.string() })).describe('Items or lists that could not be read'),
@@ -332,7 +344,13 @@ async function runSearch(call: { args: Any; signal: AbortSignal; progress(p: num
   const kinds: CanonicalKind[] = call.args.kinds?.length ? [...new Set((call.args.kinds as ItemKind[]).map(canonicalKind))] : [...CANONICAL_KINDS];
   const { ready, unavailable } = await environmentsToRead(context, call.args.environments);
   if (!ready.length) throw new Error(`No environment to search${unavailable.length ? `: ${unavailable.map((u) => `${u.environment} (${u.reason})`).join(', ')}` : ' (log in first)'}.`);
-  const matches: Array<z.infer<typeof matchOutput>> = [];
+  const { missing = false } = call.args;
+  const asItems = missing || call.args.result === 'items';
+  const filters = (call.args.pathFilter as string[] | undefined)?.map((f) => new RegExp(`^${f.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i'));
+  const wanted = (path: string) => !filters || filters.some((f) => f.test(path));
+  // (missing: per item what has no match)
+  const without: Array<{ environment: string; kind: string; id: string | null; name: string | null; count: number; paths?: string[] }> = [];
+  const matches: Array<Found & { environment: string; kind: string; id: string | null; name: string | null }> = [];
   const searched: Array<{ environment: string; items: number }> = [];
   const errors: Array<{ environment: string; kind: string; item: string | null; error: string }> = [];
   let done = 0;
@@ -342,24 +360,44 @@ async function runSearch(call: { args: Any; signal: AbortSignal; progress(p: num
       const reader = new ItemReader(exporterForEnvironment(environment, context, call.signal, true));
       let items = 0;
       for (const kind of kinds) {
-        let refs;
+        let docs;
         try {
-          refs = await reader.list(kind);
+          // (kept only when every item could be read)
+          docs = await cached(environment.client, kind, context.now?.() ?? Date.now(), async () => {
+            let complete = true;
+            const value: Array<{ id: string | null; name: string | null; doc: Any }> = [];
+            await inBatches(await reader.list(kind), async (ref) => {
+              try {
+                // (a target system's rules and notifications are kinds of their own: not read again here)
+                value.push({ id: ref.id, name: ref.name, doc: await reader.read(kind, ref, kind === 'targetSystem' ? { ownOnly: true } : undefined) });
+              } catch (error) {
+                call.signal.throwIfAborted();
+                complete = false;
+                errors.push({ environment: environment.name, kind, item: ref.name ?? ref.id, error: errorMessage(error) });
+              }
+            });
+            return { value, keep: complete };
+          });
         } catch (error) {
           call.signal.throwIfAborted();
           errors.push({ environment: environment.name, kind, item: null, error: errorMessage(error) });
           continue;
         }
-        await inBatches(refs, async (ref) => {
-          try {
-            const doc = await reader.read(kind, ref);
-            items++;
-            for (const hit of searchDocument(doc, test)) matches.push({ environment: environment.name, kind, id: ref.id, name: ref.name, ...hit });
-          } catch (error) {
-            call.signal.throwIfAborted();
-            errors.push({ environment: environment.name, kind, item: ref.name ?? ref.id, error: errorMessage(error) });
+        for (const { id, name, doc } of docs) {
+          items++;
+          const hits = searchDocument(doc, test).filter((hit) => wanted(hit.path));
+          if (!missing) {
+            for (const hit of hits) matches.push({ environment: environment.name, kind, id, name, ...hit });
+            continue;
           }
-        });
+          if (!filters) {
+            if (!hits.length) without.push({ environment: environment.name, kind, id, name, count: 0 });
+            continue;
+          }
+          const found = new Set(hits.map((hit) => hit.path));
+          const lacking = [...new Set(searchDocument(doc, (text) => text.trim() !== '').map((t) => t.path))].filter((path) => wanted(path) && !found.has(path));
+          if (lacking.length) without.push({ environment: environment.name, kind, id, name, count: lacking.length, ...(call.args.paths ? { paths: lacking } : {}) });
+        }
       }
       searched.push({ environment: environment.name, items });
       await call.progress(++done, `searched ${environment.name}`);
@@ -376,12 +414,36 @@ async function runSearch(call: { args: Any; signal: AbortSignal; progress(p: num
       (a.line ?? 0) - (b.line ?? 0),
   );
   searched.sort((a, b) => order(a.environment) - order(b.environment));
-  const shown = matches.slice(offset, offset + limit);
+  const grouped = new Map<string, { environment: string; kind: string; id: string | null; name: string | null; count: number; paths?: string[] }>();
+  if (asItems && !missing) {
+    for (const { environment, kind, id, name, path } of matches) {
+      const key = JSON.stringify([environment, kind, id, name]);
+      const row = grouped.get(key) ?? { environment, kind, id, name, count: 0, ...(call.args.paths ? { paths: [] as string[] } : {}) };
+      grouped.set(key, row);
+      row.count++;
+      if (row.paths && !row.paths.includes(path)) row.paths.push(path);
+    }
+  }
+  without.sort((a, b) => order(a.environment) - order(b.environment) || kinds.indexOf(a.kind as CanonicalKind) - kinds.indexOf(b.kind as CanonicalKind) || String(a.name).localeCompare(String(b.name)));
+  const rows: unknown[] = missing ? without : asItems ? [...grouped.values()] : matches;
+  const page = rows.slice(offset, offset + limit);
+  const shown =
+    asItems
+      ? []
+      : ((page as typeof matches).map(({ line, before, after, ...m }) => ({
+          ...m,
+          ...(line === null ? {} : { line }),
+          ...(call.args.surrounding && before !== null ? { before } : {}),
+          ...(call.args.surrounding && after !== null ? { after } : {}),
+        })) as any[]);
   const summary =
-    `${matches.length} match(es) of ${JSON.stringify(query)} in ${searched.length} environment(s)` +
-    `${matches.length > offset + shown.length ? `; showing ${offset + 1}-${offset + shown.length} (use offset for more)` : ''}` +
+    `${missing ? `${rows.length} item(s) without` : `${matches.length} match(es)${asItems ? ` in ${rows.length} item(s)` : ''} of`} ${JSON.stringify(query)} in ${searched.length} environment(s)` +
+    `${rows.length > offset + page.length ? `; showing ${offset + 1}-${offset + page.length} (use offset for more)` : ''}` +
     `${unavailable.length ? `; not searched: ${unavailable.map((u) => u.environment).join(', ')}` : ''}${errors.length ? `; ${errors.length} could not be read` : ''}.`;
-  return { summary, structured: { total: matches.length, offset, limit, matches: shown, searched, unavailable, errors } };
+  return {
+    summary,
+    structured: { total: rows.length, offset, limit, matches: shown, ...(asItems ? { items: page as any[] } : {}), searched, unavailable, errors },
+  };
 }
 
 

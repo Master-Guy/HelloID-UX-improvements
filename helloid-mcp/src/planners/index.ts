@@ -64,11 +64,13 @@ export const IMPORT_ORDER = [
 /** Whether a file of those has what its import needs. */
 /** What an "incomplete" file of a kind is missing, for the skip message. */
 const REQUIRED_HINT: Record<string, string> = {
+  targetSystem: 'its script texts were left out: read it with include ["scripts", "permissionScripts", "rules", "notifications"], or use helloid_export',
   businessRule: 'needs "rule" as an object with a string "name"',
 };
 
 const SINGLE_VALID: Record<string, (data: Any) => boolean> = {
-  targetSystem: () => true,
+  // (not an overview of helloid_get_target_system: its scripts are placeholders)
+  targetSystem: (data) => data.scriptsLeftOut !== true,
   sourceSystem: (data) => isPlainObject(data.system) && typeof data.system.displayName === 'string',
   notificationSystem: (data) => isPlainObject(data.system) && typeof data.system.displayName === 'string',
   notifications: (data) => Array.isArray(data.notifications),

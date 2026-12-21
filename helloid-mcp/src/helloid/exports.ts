@@ -87,6 +87,11 @@ export class GatewayReader {
     return this.client.gatewayJson<T>({ method: 'POST', path, query, body, signal: this.signal, ...(this.trace ? { trace: this.trace } : {}) });
   }
 
+  /** What this reader has remembered (with memo), by path and query. */
+  remembered(): Array<[string, Promise<unknown>]> {
+    return [...(this.memo ?? [])];
+  }
+
   /** Throws when the caller cancelled. */
   checkAborted(): void {
     this.signal?.throwIfAborted();
@@ -155,6 +160,18 @@ export interface ExportOrigin {
 
 /** The time zone of this machine, as the userscript takes the browser's. */
 export const localTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+/** What Exporter.targetSystem reads. */
+export interface TargetSystemOptions {
+  /** Without what only refers to the system (the default of the three below). */
+  ownOnly?: boolean;
+  notifications?: boolean;
+  /** rows: the rules as the entitlements overview lists them (one request), not each rule in full. */
+  rules?: 'full' | 'rows' | 'none';
+  usedBy?: boolean;
+  /** For an edit of the system's own settings: without what no import reads (default scripts, agent summary and names). */
+  forEdit?: boolean;
+}
 
 /** A part of Export everything (everythingParts in the userscript). */
 interface EverythingPart {
@@ -386,32 +403,38 @@ export class Exporter {
   }
 
   /** The export file of one target system (by ID). */
-  async targetSystem(systemId: string, known?: Any[], options: { ownOnly?: boolean } = {}): Promise<Any> {
+  /** What this exporter has read, for another reader of the same call (only with memo). */
+  remembered(): Array<[string, Promise<unknown>]> {
+    return this.reader.remembered();
+  }
+
+  async targetSystem(systemId: string, known?: Any[], options: TargetSystemOptions = {}): Promise<Any> {
     // ownOnly: without what only refers to the system (its business rules, notifications, the systems using it),
     // which is one request per rule and per other system. The import leaves what the file does not have as it is.
     const related = options.ownOnly !== true;
+    const wantNotifications = options.notifications ?? related;
+    const wantRules = options.rules ?? (related ? 'full' : 'none');
+    const wantUsedBy = options.usedBy ?? related;
     const systems = known ?? (await this.fetchSystems());
     const system = systems.find((s) => s?.systemId === systemId);
     if (!system) throw new NotFoundError(`Target system '${systemId}' is not in HelloID's list of target systems.`);
 
     const paths = CONNECTOR_EXPORTS[system.templateIdentifier]?.(system.systemId) ?? {};
-    const names = Object.keys(paths);
+    const names = Object.keys(paths).filter((n) => !(options.forEdit && n === 'defaultScripts'));
     const couldNotRead: string[] = [];
     const [agents, notifications, rules, usedBy, answers] = await Promise.all([
-      this.collectTargetAgents(system.systemId).catch(() => ({ couldNotRead: true })),
-      !related ? Promise.resolve({}) : this.collectNotifications(system).catch(() => {
+      (options.forEdit ? this.get(GATEWAY.agentSelection(system.systemId)).then((selected) => ({ selected })) : this.collectTargetAgents(system.systemId)).catch(() => ({ couldNotRead: true })),
+      !wantNotifications ? Promise.resolve({}) : this.collectNotifications(system).catch(() => {
         this.reader.checkAborted();
         couldNotRead.push('notifications');
         return {};
       }),
       // Only the rules that have an entitlement for this system
-      !related ? Promise.resolve(undefined) : this.get(GATEWAY.entitlementsOverview(system.systemId), { skip: 0, take: TAKE_ALL }).then((overview) =>
-        this.collectRules(
-          rowsOf(overview).filter((r) => RULE_ENTITLEMENT_FIELDS.some((f) => r[f] === true)),
-          system,
-        ),
-      ),
-      !related ? Promise.resolve(undefined) : this.collectUsedBy(system, systems),
+      wantRules === 'none' ? Promise.resolve(undefined) : this.get(GATEWAY.entitlementsOverview(system.systemId), { skip: 0, take: TAKE_ALL }).then((overview) => {
+        const rows = rowsOf(overview).filter((r) => RULE_ENTITLEMENT_FIELDS.some((f) => r[f] === true));
+        return wantRules === 'rows' ? rows : this.collectRules(rows, system);
+      }),
+      !wantUsedBy ? Promise.resolve(undefined) : this.collectUsedBy(system, systems),
       Promise.all(
         names.map((n) =>
           this.get(paths[n]!).catch((e: unknown) => {

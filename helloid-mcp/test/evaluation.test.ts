@@ -192,7 +192,7 @@ describe('helloid_evaluate_rules_persons', () => {
     const counts = await callOk(client, 'helloid_evaluate_rules_persons', { environment: 'training', ruleIds: [IDS.r1, missing] });
     assert.equal(counts.count, 2);
     assert.equal(counts.rules[0].total, 3);
-    assert.deepEqual(counts.rules[0].persons, []);
+    assert.equal(counts.rules[0].persons, undefined);
     assert.equal(counts.rules[1].total, null);
     assert.match(counts.rules[1].error, /no business rule/);
     const named = await callOk(client, 'helloid_evaluate_rules_persons', { environment: 'training', ruleIds: [IDS.r1], names: 2 });

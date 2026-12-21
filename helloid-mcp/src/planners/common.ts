@@ -60,6 +60,9 @@ const withTrace = (trace: RequestTrace | undefined) => (trace ? { trace } : {});
 /** The reads that are POSTs (they change nothing), so that they can be remembered like a GET. */
 const READ_ONLY_POSTS = new Set([`${IMPORT_PATHS.rules}/overview`]);
 
+/** Saving a target system's scripts: what the list of target systems has stays as it was. */
+const SCRIPT_SAVE = /^\/connector\/powershell-target\/api\/configuration\/[^/]+\/(account|permissions)$/;
+
 /** A read remembered while `memo` is set (an answer is copied for each caller: planners change what they get). */
 async function remembered(memo: Map<string, Promise<unknown>>, key: string, read: () => Promise<Any>): Promise<Any> {
   let answer = memo.get(key);
@@ -73,6 +76,8 @@ async function remembered(memo: Map<string, Promise<unknown>>, key: string, read
 
 /** What a plan keeps for its requests: read at every request, so the call that runs the plan sets them. */
 export interface PlannerHolder {
+  /** While an apply runs: the list of target systems, kept across the writes that cannot change it. */
+  listMemo?: Map<string, Promise<unknown>> | undefined;
   signal: AbortSignal | undefined;
   /** Timing, logging and progress of the requests of the running call. */
   trace?: RequestTrace | undefined;
@@ -92,6 +97,7 @@ export function clientGateway(
   signal: () => AbortSignal | undefined,
   trace: () => RequestTrace | undefined = () => undefined,
   memo: () => Map<string, Promise<unknown>> | undefined = () => undefined,
+  listMemo?: () => Map<string, Promise<unknown>> | undefined,
 ): PlannerGateway {
   const read = async (path: string) => {
     try {
@@ -122,7 +128,7 @@ export function clientGateway(
   };
   return {
     async fetch(path) {
-      const memory = memo();
+      const memory = (path === IMPORT_PATHS.systems ? listMemo?.() : undefined) ?? memo();
       return memory ? remembered(memory, `GET ${path}`, () => read(path)) : read(path);
     },
     async send(path, method, body) {
@@ -132,6 +138,7 @@ export function clientGateway(
       }
       // (a write: what was read before is not what is there now)
       memory?.clear();
+      if (!SCRIPT_SAVE.test(path)) listMemo?.()?.clear();
       return send(path, method, body);
     },
   };

@@ -2,6 +2,7 @@
 // errors as tool results (isError) and structured output. A tool is a ToolDefinition; register()
 // turns it into an MCP tool.
 
+import { clearSearchCache } from './search-cache.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ServerNotification, ServerRequest, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
@@ -203,7 +204,7 @@ export class UnknownEnvironmentError extends Error {
 type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
 /** The console line of a tool call, as config.json console asks (its summary is that of the audit: never a secret). */
-function logCall(context: AppContext, tool: ToolDefinition<any, any, any>, environment: string | null, result: AuditResult, summary: string, changes: AuditChange[], ms: number): void {
+function logCall(context: AppContext, tool: ToolDefinition<any, any, any>, environment: string | null, result: AuditResult, summary: string, changes: AuditChange[], ms: number, size: number): void {
   // (an environment's own settings over the general ones)
   const own = environment !== null ? context.config.environments[environment]?.console : undefined;
   const wanted = { ...context.config.console, ...own };
@@ -219,7 +220,7 @@ function logCall(context: AppContext, tool: ToolDefinition<any, any, any>, envir
   const text = result === 'refused' ? summary.replace(/^Refused:\s*/, '') : summary;
   const unnamed = changes.map((c) => c.item).filter((item) => !text.includes(item));
   const items = unnamed.length ? ` ${short(`Items: ${unnamed.join('; ')}`, 500)}` : '';
-  const line = `${what} ${tool.name}${environment ? ` (${environment})` : ''} ${(ms / 1000).toFixed(1)}s: ${short(text, 300)}${items}`;
+  const line = `${what} ${tool.name}${environment ? ` (${environment})` : ''} ${(ms / 1000).toFixed(1)}s: ${short(text, 300)}${items} [${(size / 1000).toFixed(1)}k chars]`;
   if (result === 'ok') context.logger.info(line);
   else context.logger.warn(line);
 }
@@ -315,7 +316,11 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
           changes.push(...more);
         },
       };
-      const outcome = await tool.handler(call as never, context);
+      // (also before a change that then fails halfway)
+      if (tool.annotations?.readOnlyHint === false) clearSearchCache();
+      const outcome = await tool.handler(call as never, context).finally(() => {
+        if (tool.annotations?.readOnlyHint === false) clearSearchCache();
+      });
       summary = outcome.summary;
       strict = outcome.strictAudit === true;
       response = { content: [{ type: 'text', text: outcome.summary }, ...(outcome.content ?? [])] };
@@ -326,7 +331,7 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
       response = errorResult(summary);
     }
 
-    logCall(context, tool, environmentName, result, summary, changes, Date.now() - started);
+    logCall(context, tool, environmentName, result, summary, changes, Date.now() - started, JSON.stringify(response).length);
     const entry = {
       sessionId: sessionId ?? null,
       environment: environmentName,

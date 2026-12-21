@@ -52,7 +52,7 @@ export interface ImportPlanData {
 
 /** A PlannerEnv on an environment's client; the signal comes from the holder. */
 export function plannerEnv(environment: ResolvedEnvironment, context: AppContext, holder: PlannerHolder, overrides: Partial<PlannerEnv> = {}) {
-  return makeEnv(clientGateway(environment.client, () => holder.signal, () => holder.trace, () => holder.memo), environment.config.baseUrl, localTimeZone(), { now: context.now, ...overrides });
+  return makeEnv(clientGateway(environment.client, () => holder.signal, () => holder.trace, () => holder.memo, () => holder.listMemo), environment.config.baseUrl, localTimeZone(), { now: context.now, ...overrides });
 }
 
 const createdOutput = z.object({
@@ -415,8 +415,11 @@ export const applyPlanTool = defineTool({
           holder.memo = undefined;
         }
         context.plans.markApplied(plan);
+        holder.listMemo = new Map();
         const total = toDo(entries).length;
         let running = 0;
+        // (what an earlier item of this run read or wrote is not compared again: it may have changed it)
+        const handled = new Set<string>();
         const result = await runImport(entries, async (entry, run) => {
           say(`item ${++running} of ${total}: ${entry.label}`);
           // (the items the entry makes, with their new IDs)
@@ -427,6 +430,15 @@ export const applyPlanTool = defineTool({
           };
           const touches = entry.touches ?? [];
           const before = await Promise.all(touches.map((t) => t.read(env).catch(() => undefined)));
+          // Changed by someone else while the plan is applied: this item is not written
+          const changed = touches.filter((t, i) => !handled.has(t.key) && t.key in plan.fingerprints && fingerprint(before[i]) !== plan.fingerprints[t.key]);
+          for (const t of touches) handled.add(t.key);
+          if (changed.length) {
+            throw new Error(
+              `not written: ${changed.map((t) => t.label).join(', ')} changed in HelloID while the plan was applied (or could not be read again). ` +
+                'Plan this item again.',
+            );
+          }
           const record = async () => {
             const changes: AuditChange[] = [];
             for (const [i, t] of touches.entries()) {
@@ -465,6 +477,7 @@ export const applyPlanTool = defineTool({
       } finally {
         holder.signal = undefined;
         holder.trace = undefined;
+        holder.listMemo = undefined;
         env.onCreated = undefined;
       }
     });

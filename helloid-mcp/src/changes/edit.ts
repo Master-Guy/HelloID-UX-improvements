@@ -1,8 +1,8 @@
-// Partial changes to an export file (helloid_plan_edit): set, unset and list operations, checked
+// Partial changes to an export file (helloid_plan_edit): set, unset, list and text operations, checked
 // against what the kind allows (the parts its import reads, its identity fields, its lists). Only
 // what is listed changes; everything else stays as exported.
 //
-// Order: the list operations first, then the sets, then the unsets (each in the order given).
+// Order: the list operations first, then the sets, the text operations, the unsets (each in the order given).
 
 import { ENTRY_VALUE, isPlainObject, isSecretEntry, SECRET_MASK, SECRET_NAME } from '../safety.ts';
 import { EditError, formatPath, listsChanged, parsePath, patternOf, readablePath, resolvePath, type Segment, sameValue, valuesAtPattern } from './paths.ts';
@@ -54,7 +54,24 @@ export interface ListChange {
   replaceList?: boolean | undefined;
 }
 
+/** A change inside a text (a script), made here so the caller does not need the whole text. */
+export interface TextChange {
+  path: string;
+  /** Added after the text, on new lines. */
+  append?: string | undefined;
+  /** Added before the text, on lines of its own. */
+  prepend?: string | undefined;
+  /** The text to replace (exactly once in it) by "replace". */
+  find?: string | undefined;
+  replace?: string | undefined;
+  /** Replace every occurrence of find, not exactly one. */
+  all?: boolean | undefined;
+  /** Leave the text as it is when it has this already. */
+  skipIfContains?: string | undefined;
+}
+
 export interface Changes {
+  text?: TextChange[] | undefined;
   set?: SetChange[] | undefined;
   unset?: string[] | undefined;
   lists?: ListChange[] | undefined;
@@ -290,6 +307,45 @@ export function applyChanges(original: Any, changes: Changes, spec: EditSpec): {
       secretEntry: entry || secretOf(found.parent),
       warnings: found.exists ? [] : [`"${formatPath(found.concrete)}" is a new property: the export did not have it, so check its name (HelloID may ignore it).`],
     });
+  }
+
+  // Text operations
+  for (const [n, change] of (changes.text ?? []).entries()) {
+    const where = `changes.text[${n}] (${JSON.stringify(change.path)})`;
+    const given = (['append', 'prepend', 'find'] as const).filter((k) => change[k] !== undefined);
+    if (given.length !== 1 || (change.find === undefined) !== (change.replace === undefined)) {
+      throw new EditError(`${where}: give one of append, prepend, or find with replace.`);
+    }
+    const segments = parsePath(change.path);
+    checkRoot(spec, segments, where);
+    const found = resolvePath(doc, segments, `${where}: the path`);
+    if (!found.exists || typeof found.value !== 'string') throw new EditError(`${where}: there is no text at this path.`);
+    checkIdentity(spec, found.concrete, where);
+    const before: string = found.value;
+    const key = found.key;
+    if (before === SECRET_MASK || (typeof key === 'string' && SECRET_NAME.test(key)) || secretOf(found.parent)) throw new EditError(`${where}: a secret cannot be changed this way; use set.`);
+    const eol = before.includes('\r\n') ? '\r\n' : '\n';
+    const lines = (text: string) => text.replace(/\r\n/g, '\n').replace(/\n/g, eol);
+    if (change.skipIfContains !== undefined && lines(before).includes(lines(change.skipIfContains))) continue;
+    let after: string;
+    if (change.append !== undefined) {
+      // (a text that ends with a line end keeps doing so)
+      const added = lines(change.append);
+      if (before === '') after = added;
+      else if (before.endsWith('\n')) after = `${before}${added}${added.endsWith('\n') ? '' : eol}`;
+      else after = `${before}${eol}${added}`;
+    }
+    else if (change.prepend !== undefined) after = `${lines(change.prepend)}${change.prepend.endsWith('\n') || before === '' ? '' : eol}${before}`;
+    else {
+      // (compared with one kind of line end, so a find of several lines matches)
+      const needle = lines(change.find!);
+      const count = needle ? lines(before).split(needle).length - 1 : 0;
+      if (change.all ? count < 1 : count !== 1) throw new EditError(`${where}: find must occur ${change.all ? 'at least' : 'exactly'} once in the text; it occurs ${count} times (all: true replaces every one).`);
+      after = lines(before).split(needle).join(lines(change.replace!));
+    }
+    const target = readablePath(doc, found.concrete);
+    found.parent[found.key] = after;
+    details.push({ change: 'text', path: change.path, target, newProperty: false, before, after, secretEntry: false, warnings: [] });
   }
 
   // Unsets

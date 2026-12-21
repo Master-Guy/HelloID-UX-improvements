@@ -342,7 +342,10 @@ export const getBusinessRules = defineTool({
   environment: true,
   input: {
     ruleIds: z.array(z.string().min(1)).min(1).max(MAX_BULK_READ).describe('The rules (helloid_list_business_rules)'),
-    detail: detailInput,
+    detail: z
+      .enum(['full', 'short'])
+      .default('short')
+      .describe('short (default): name, state and counts. full: each rule with its conditions and entitlements (large: ask only for the rules that need it)'),
   },
   output: {
     count: z.number(),

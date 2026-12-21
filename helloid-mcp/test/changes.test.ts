@@ -733,6 +733,82 @@ describe('helloid_compare', () => {
   });
 });
 
+describe('changes.text', () => {
+  it('appends to and replaces in a script without sending it, and skips what has it already', async () => {
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first\r\nsecond' };
+    const plan = (text: object) => ok('helloid_plan_bulk_edit', env({ kind: 'targetSystem', items: [{ id: IDS.alpha }], changes: { text: [{ path: 'configuration.scripts.accountCreate', ...text }] } }));
+    const added = await plan({ append: 'third\nfourth', skipIfContains: 'CHG1' });
+    assert.equal(added.items[0].changes[0].text.added, 2);
+    const applied = await ok('helloid_apply_plan', env({ planId: added.planId }));
+    assert.equal(applied.failed, 0, applied.overview);
+    assert.equal(dataA.powershellConfigurations[IDS.alpha].scripts.accountCreate, 'first\r\nsecond\r\nthird\r\nfourth');
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first\n' };
+    const short = await ok('helloid_plan_bulk_edit', env({ kind: 'targetSystem', detail: 'short', items: [{ id: IDS.alpha }], changes: { text: [{ path: 'configuration.scripts.accountCreate', append: 'last' }] } }));
+    assert.match(short.overview, /1 change\(s\) \(\+1\/-0 lines\)/);
+    await ok('helloid_apply_plan', env({ planId: short.planId }));
+    assert.equal(dataA.powershellConfigurations[IDS.alpha].scripts.accountCreate, 'first\nlast\n');
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first\r\nsecond\r\nthird\r\nfourth' };
+    const skipped = await plan({ append: 'again', skipIfContains: 'third\nfourth' });
+    assert.deepEqual(skipped.items[0].changes, []);
+    await refused('helloid_plan_edit', env({ kind: 'targetSystem', id: IDS.alpha, changes: { text: [{ path: 'configuration.scripts.accountCreate', find: 'absent', replace: 'x' }] } }), /exactly once/);
+  });
+});
+
+describe('a change made while a plan is applied', () => {
+  it('is not overwritten: that item fails, the items before it are done', async () => {
+    const planned = await ok('helloid_plan_bulk_edit', env({ kind: 'businessRule', items: [{ id: IDS.r1 }, { id: IDS.r2 }], changes: { set: [{ path: 'rule.description', value: 'Planned' }] } }));
+    // (someone else changes the second rule as soon as the first is written)
+    let first = dataA.rules[IDS.r1];
+    Object.defineProperty(dataA.rules, IDS.r1, {
+      enumerable: true,
+      configurable: true,
+      get: () => first,
+      set: (value) => {
+        first = value;
+        dataA.rules[IDS.r2] = { ...dataA.rules[IDS.r2], description: 'Changed outside' };
+      },
+    });
+    let seen = first.description;
+    Object.defineProperty(first, 'description', {
+      enumerable: true,
+      configurable: true,
+      get: () => seen,
+      set: (value) => {
+        seen = value;
+        dataA.rules[IDS.r2] = { ...dataA.rules[IDS.r2], description: 'Changed outside' };
+      },
+    });
+    const applied = await applyPlan(planned.planId);
+    assert.equal(applied.done, 1, applied.overview);
+    assert.equal(applied.failed, 1, applied.overview);
+    assert.match(applied.overview, /changed in HelloID while the plan was applied/);
+    assert.equal(dataA.rules[IDS.r2].description, 'Changed outside');
+  });
+});
+
+describe('reads of a script edit plan', () => {
+  it('reads each path once, without default scripts and agent summary', async () => {
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first' };
+    const start = fakeA.state.gatewayRequests.length;
+    await ok('helloid_plan_bulk_edit', env({ kind: 'targetSystem', items: [{ id: IDS.alpha }], changes: { text: [{ path: 'configuration.scripts.accountCreate', append: 'second' }] } }));
+    const paths = fakeA.state.gatewayRequests.slice(start).filter((r: any) => r.method === 'GET' && /target-systems|connector|agent/.test(r.path)).map((r: any) => `${r.path}?${r.query}`);
+    assert.deepEqual(paths.filter((p: string, n: number) => paths.indexOf(p) !== n), []);
+    assert.deepEqual(paths.filter((p: string) => /\/default|summary/.test(p)), []);
+  });
+});
+
+describe('large bulk plans', () => {
+  it('are shown short unless full is asked for; replace all', async () => {
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: Array.from({ length: 900 }, () => `Write-Output "${'long '.repeat(300)}"`).join('\n') };
+    const args = { kind: 'targetSystem', items: [{ id: IDS.alpha }], changes: { text: [{ path: 'configuration.scripts.accountCreate', find: 'Write-Output', replace: 'return', all: true }] } };
+    const plan = await ok('helloid_plan_bulk_edit', env(args));
+    assert.deepEqual(plan.items[0].changes, []);
+    assert.match(plan.overview, /\(\+900\/-900 lines\)/);
+    const full = await ok('helloid_plan_bulk_edit', env({ ...args, detail: 'full' }));
+    assert.equal(full.items[0].changes.length, 1);
+  });
+});
+
 describe('helloid_search_configuration', () => {
   it('plain text (case-insensitive), regex, kinds and environments', async () => {
     const plain = await ok('helloid_search_configuration', { query: 'write-output' });
@@ -752,8 +828,26 @@ describe('helloid_search_configuration', () => {
 
   it('a text of several lines: the line number and the lines around it', async () => {
     dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first\nsecond needle\nthird' };
-    const found = await ok('helloid_search_configuration', { query: 'NEEDLE', environments: ['training'], kinds: ['targetSystem'] });
+    const found = await ok('helloid_search_configuration', { query: 'NEEDLE', environments: ['training'], kinds: ['targetSystem'], surrounding: true });
     assert.deepEqual(found.matches.map((m: any) => [m.path, m.line, m.text, m.before, m.after]), [['configuration.scripts.accountCreate', 2, 'second needle', 'first', 'third']]);
+
+    // (again within a minute: not read again; as items; without the lines around it)
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'changed in the portal' };
+    const args = { query: 'needle', environments: ['training'], kinds: ['targetSystem'] };
+    const again = await ok('helloid_search_configuration', args);
+    assert.equal(again.total, 1);
+    assert.equal(again.matches[0].before, undefined);
+    const items = await ok('helloid_search_configuration', { ...args, result: 'items', paths: true });
+    assert.deepEqual(items.matches, []);
+    assert.deepEqual(items.items.map((i: any) => [i.id, i.count, i.paths]), [[IDS.alpha, 1, ['configuration.scripts.accountCreate']]]);
+  });
+
+  it('can limit the paths and list what does not match', async () => {
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'has needle', accountUpdate: 'nothing here' };
+    const args = { environments: ['training'], kinds: ['targetSystem'], query: 'needle', pathFilter: ['configuration.scripts.*'] };
+    assert.equal((await ok('helloid_search_configuration', args)).total, 1);
+    const lacking = await ok('helloid_search_configuration', { ...args, missing: true, paths: true });
+    assert.deepEqual(lacking.items.map((i: any) => [i.id, i.count, i.paths]), [[IDS.alpha, 1, ['configuration.scripts.accountUpdate']]]);
   });
 
   it('never matches or returns a secret', async () => {
@@ -851,7 +945,7 @@ describe('bulk publish and bulk read of business rules', () => {
   });
 
   it('helloid_get_business_rules reads several, reports a missing one in its row, and has a short detail', async () => {
-    const full = await ok('helloid_get_business_rules', env({ ruleIds: [IDS.r1, 'ffffffff-0000-4000-8000-000000000000'] }));
+    const full = await ok('helloid_get_business_rules', env({ ruleIds: [IDS.r1, 'ffffffff-0000-4000-8000-000000000000'], detail: 'full' }));
     assert.equal(full.count, 2);
     assert.equal(full.found, 1);
     assert.ok(full.rules[0].rule);
