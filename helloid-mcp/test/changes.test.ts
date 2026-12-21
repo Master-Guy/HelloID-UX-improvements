@@ -862,3 +862,16 @@ describe('bulk publish and bulk read of business rules', () => {
     assert.ok(short.rules[0].name);
   });
 });
+
+describe('requests of a target system change', () => {
+  const ruleReads = () => fakeA.state.gatewayRequests.filter((r) => /\/service\/rules\/api\/(rules|entitlements)|entitlements-overview/.test(r.path)).map((r) => r.path);
+
+  it('a change of its own settings reads no business rules, at plan or at apply', async () => {
+    const planned = await ok('helloid_plan_bulk_edit', env({ kind: 'targetSystem', items: [{ id: IDS.alpha }], changes: { set: [{ path: 'configuration.scriptConfiguration.baseUrl', value: 'https://own.example.test' }] } }));
+    assert.deepEqual(ruleReads(), []);
+    const applied = await ok('helloid_apply_plan', env({ planId: planned.planId }));
+    assert.equal(applied.failed, 0);
+    assert.equal(applied.done, 1);
+    assert.deepEqual(ruleReads(), []);
+  });
+});

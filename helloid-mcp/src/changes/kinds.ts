@@ -89,9 +89,14 @@ export class ItemReader {
   }
 
   /** The item as its export file (what the helloid_get_* tool gives; for a notification: the notification). */
-  read(kind: CanonicalKind, ref: ItemRef): Promise<Any> {
-    return KINDS[kind].read(this, ref);
+  read(kind: CanonicalKind, ref: ItemRef, options?: ReadOptions): Promise<Any> {
+    return KINDS[kind].read(this, ref, options);
   }
+}
+
+/** ownOnly (target systems): the system itself, without its business rules, notifications and users. */
+export interface ReadOptions {
+  ownOnly?: boolean;
 }
 
 export interface KindDef {
@@ -102,7 +107,7 @@ export interface KindDef {
   /** A settings page: one per environment, no ID. */
   single?: boolean;
   list(reader: ItemReader): Promise<ItemRef[]>;
-  read(reader: ItemReader, ref: ItemRef): Promise<Any>;
+  read(reader: ItemReader, ref: ItemRef, options?: ReadOptions): Promise<Any>;
   /** The file the import takes, from what read() gives (changed or not). */
   file(doc: Any): Any;
   /** More about an item, to tell items of the same name apart. */
@@ -128,7 +133,7 @@ export const KINDS: Record<CanonicalKind, KindDef> = {
     label: 'target system',
     importKind: 'targetSystem',
     list: async (r) => (await r.exporter.fetchSystems()).filter((s) => s?.systemId).map((s) => ref(s.systemId, s.displayName, s)),
-    read: (r, item) => r.exporter.targetSystem(item.id!),
+    read: (r, item, options) => r.exporter.targetSystem(item.id!, undefined, options),
     file: asIs,
     spec: {
       roots: ['configuration', 'resources', 'agents', 'notifications', 'rules'],

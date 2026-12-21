@@ -174,9 +174,16 @@ function auditEdit(args: Record<string, unknown>): unknown {
  * will be, each change, and the notes (a rule's draft, the DryRun check of target system scripts).
  * Throws when a change cannot be made.
  */
+/** Whether every change is in the configuration or the resources of a target system. */
+function onlyOwnSettings(changes: Changes): boolean {
+  const paths = [...(changes.set ?? []).map((c) => c.path), ...(changes.unset ?? []), ...(changes.lists ?? []).map((c) => c.path)];
+  return paths.length > 0 && paths.every((path) => /^(configuration|resources)([.[]|$)/.test(path));
+}
+
 async function prepareEdit(reader: ItemReader, kind: CanonicalKind, item: Awaited<ReturnType<ItemReader['find']>>, changes: Changes) {
   const def = KINDS[kind];
-  let doc = await reader.read(kind, item);
+  // A change of the system's own settings (e.g. a script) does not need its business rules and the rest
+  let doc = await reader.read(kind, item, kind === 'targetSystem' && onlyOwnSettings(changes) ? { ownOnly: true } : undefined);
   const notes: string[] = [];
   if (kind === 'businessRule') {
     const rule = doc.rule ?? {};

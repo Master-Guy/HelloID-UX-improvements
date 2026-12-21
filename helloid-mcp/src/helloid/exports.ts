@@ -386,7 +386,10 @@ export class Exporter {
   }
 
   /** The export file of one target system (by ID). */
-  async targetSystem(systemId: string, known?: Any[]): Promise<Any> {
+  async targetSystem(systemId: string, known?: Any[], options: { ownOnly?: boolean } = {}): Promise<Any> {
+    // ownOnly: without what only refers to the system (its business rules, notifications, the systems using it),
+    // which is one request per rule and per other system. The import leaves what the file does not have as it is.
+    const related = options.ownOnly !== true;
     const systems = known ?? (await this.fetchSystems());
     const system = systems.find((s) => s?.systemId === systemId);
     if (!system) throw new NotFoundError(`Target system '${systemId}' is not in HelloID's list of target systems.`);
@@ -396,19 +399,19 @@ export class Exporter {
     const couldNotRead: string[] = [];
     const [agents, notifications, rules, usedBy, answers] = await Promise.all([
       this.collectTargetAgents(system.systemId).catch(() => ({ couldNotRead: true })),
-      this.collectNotifications(system).catch(() => {
+      !related ? Promise.resolve({}) : this.collectNotifications(system).catch(() => {
         this.reader.checkAborted();
         couldNotRead.push('notifications');
         return {};
       }),
       // Only the rules that have an entitlement for this system
-      this.get(GATEWAY.entitlementsOverview(system.systemId), { skip: 0, take: TAKE_ALL }).then((overview) =>
+      !related ? Promise.resolve(undefined) : this.get(GATEWAY.entitlementsOverview(system.systemId), { skip: 0, take: TAKE_ALL }).then((overview) =>
         this.collectRules(
           rowsOf(overview).filter((r) => RULE_ENTITLEMENT_FIELDS.some((f) => r[f] === true)),
           system,
         ),
       ),
-      this.collectUsedBy(system, systems),
+      !related ? Promise.resolve(undefined) : this.collectUsedBy(system, systems),
       Promise.all(
         names.map((n) =>
           this.get(paths[n]!).catch((e: unknown) => {
@@ -449,10 +452,10 @@ export class Exporter {
       agents,
       ...others,
       accountsReference: `Person.Accounts.${accountsReference(system.systemId)}`,
-      usedBy,
+      ...(usedBy ? { usedBy } : {}),
       ...notifications,
       ...(couldNotRead.length ? { couldNotRead } : {}),
-      rules,
+      ...(rules ? { rules } : {}),
     };
   }
 
