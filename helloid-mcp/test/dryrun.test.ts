@@ -460,6 +460,19 @@ describe('helloid_dryrun_uniqueness', () => {
   });
 });
 
+describe('helloid_list_scripts', () => {
+  it('gives each distinct script once with where it is used, the text only for the hashes asked', async () => {
+    const list = (await ok('helloid_list_scripts', { environment: 'training', pathFilter: ['configuration.scripts.*'] })).structuredContent as any;
+    assert.ok(list.total >= 1);
+    assert.ok(list.scripts.every((s: any) => s.text === undefined && s.uses.every((u: any) => u.path.startsWith('configuration.scripts.') && u.count === 1 && u.systemIds === undefined)));
+    assert.deepEqual(list.systems, []);
+    const one = (await ok('helloid_list_scripts', { environment: 'training', hashes: [list.scripts[0].hash] })).structuredContent as any;
+    assert.equal(one.total, 1);
+    assert.equal(one.scripts[0].text.length, one.scripts[0].chars);
+    assert.deepEqual(one.systems.map((s: any) => s.systemId), [IDS.alpha]);
+  });
+});
+
 describe('helloid_check_scripts', () => {
   it('every script of every PowerShell system, findings with line numbers, empty ones apart', async () => {
     const result = await ok('helloid_check_scripts', { listNotSet: true });

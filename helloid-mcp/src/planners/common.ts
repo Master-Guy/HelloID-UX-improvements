@@ -60,6 +60,16 @@ const withTrace = (trace: RequestTrace | undefined) => (trace ? { trace } : {});
 /** The reads that are POSTs (they change nothing), so that they can be remembered like a GET. */
 const READ_ONLY_POSTS = new Set([`${IMPORT_PATHS.rules}/overview`]);
 
+export interface ItemMemo {
+  reads: Map<string, Promise<unknown>>;
+  /** The item was written: the configuration is read anew from then on (HelloID may need a moment to show a change). */
+  wrote: boolean;
+}
+
+/** A system's resources and agent selection: a script save leaves them, and nothing waits for them to change. */
+const STABLE_READ = /\/(resources|selected-agents)\/[^/?]+$/;
+const CONFIGURATION_READ = /^\/connector\/powershell-target\/api\/configuration\/[^/?]+$/;
+
 /** Saving a target system's scripts: what the list of target systems has stays as it was. */
 const SCRIPT_SAVE = /^\/connector\/powershell-target\/api\/configuration\/[^/]+\/(account|permissions)$/;
 
@@ -78,6 +88,8 @@ async function remembered(memo: Map<string, Promise<unknown>>, key: string, read
 export interface PlannerHolder {
   /** While an apply runs: the list of target systems, kept across the writes that cannot change it. */
   listMemo?: Map<string, Promise<unknown>> | undefined;
+  /** While an apply handles one item: what was read of a system, as long as this item's writes cannot have changed it. */
+  itemMemo?: ItemMemo | undefined;
   signal: AbortSignal | undefined;
   /** Timing, logging and progress of the requests of the running call. */
   trace?: RequestTrace | undefined;
@@ -98,6 +110,7 @@ export function clientGateway(
   trace: () => RequestTrace | undefined = () => undefined,
   memo: () => Map<string, Promise<unknown>> | undefined = () => undefined,
   listMemo?: () => Map<string, Promise<unknown>> | undefined,
+  itemMemo?: () => ItemMemo | undefined,
 ): PlannerGateway {
   const read = async (path: string) => {
     try {
@@ -128,7 +141,9 @@ export function clientGateway(
   };
   return {
     async fetch(path) {
-      const memory = (path === IMPORT_PATHS.systems ? listMemo?.() : undefined) ?? memo();
+      const item = itemMemo?.();
+      const kept = item && (STABLE_READ.test(path) || (!item.wrote && CONFIGURATION_READ.test(path))) ? item.reads : undefined;
+      const memory = (path === IMPORT_PATHS.systems ? listMemo?.() : undefined) ?? memo() ?? kept;
       return memory ? remembered(memory, `GET ${path}`, () => read(path)) : read(path);
     },
     async send(path, method, body) {
@@ -139,6 +154,11 @@ export function clientGateway(
       // (a write: what was read before is not what is there now)
       memory?.clear();
       if (!SCRIPT_SAVE.test(path)) listMemo?.()?.clear();
+      const item = itemMemo?.();
+      if (item) {
+        item.wrote = true;
+        if (!SCRIPT_SAVE.test(path)) item.reads.clear();
+      }
       return send(path, method, body);
     },
   };

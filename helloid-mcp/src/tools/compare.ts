@@ -16,6 +16,7 @@ import {
   environmentWithAccess,
   exporterForEnvironment,
   loggedInEnvironments,
+  pathMatcher,
   pagingInput,
   readAnnotations,
   type ResolvedEnvironment,
@@ -346,8 +347,8 @@ async function runSearch(call: { args: Any; signal: AbortSignal; progress(p: num
   if (!ready.length) throw new Error(`No environment to search${unavailable.length ? `: ${unavailable.map((u) => `${u.environment} (${u.reason})`).join(', ')}` : ' (log in first)'}.`);
   const { missing = false } = call.args;
   const asItems = missing || call.args.result === 'items';
-  const filters = (call.args.pathFilter as string[] | undefined)?.map((f) => new RegExp(`^${f.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i'));
-  const wanted = (path: string) => !filters || filters.some((f) => f.test(path));
+  const filters = call.args.pathFilter as string[] | undefined;
+  const wanted = pathMatcher(filters);
   // (missing: per item what has no match)
   const without: Array<{ environment: string; kind: string; id: string | null; name: string | null; count: number; paths?: string[] }> = [];
   const matches: Array<Found & { environment: string; kind: string; id: string | null; name: string | null }> = [];

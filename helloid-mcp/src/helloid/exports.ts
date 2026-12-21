@@ -7,6 +7,7 @@
 //
 // The data is HelloID's own JSON, of many shapes; it is handled as `any` here, as the userscript does.
 
+import { mapLimit } from '../concurrency.ts';
 import { randomUUID } from 'node:crypto';
 import {
   isPlainObject,
@@ -45,11 +46,10 @@ export const rowsOf = (answer: Any): Any[] =>
 
 const byText = (key: string) => (a: Any, b: Any) => String(a?.[key]).localeCompare(String(b?.[key]));
 
-/** Runs work on the items, BATCH at a time; the results in the order of the items. */
+/** Runs work on the items, at most BATCH at a time; the results in the order of the items. */
 export async function inBatches<T, R>(items: readonly T[], work: (item: T) => Promise<R>, size = BATCH): Promise<R[]> {
-  const results: R[] = [];
-  for (let i = 0; i < items.length; i += size) results.push(...(await Promise.all(items.slice(i, i + size).map(work))));
-  return results;
+  // (a new one starts as soon as one is done: a slow one does not hold the others up)
+  return mapLimit(items, size, (item) => work(item));
 }
 
 /**

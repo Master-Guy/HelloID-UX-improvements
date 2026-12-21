@@ -47,6 +47,8 @@ import {
   str,
   type ToolCall,
   type ToolGroup,
+  page,
+  pathMatcher,
 } from './helpers.ts';
 import { type ImportPlanData, PLAN_KIND } from './import.ts';
 
@@ -336,6 +338,103 @@ const runSummary = (what: string, system: LoadedSystem, person: { personId: stri
   `${result.logMessages.length} log message(s). Nothing was changed when the script follows the dry-run rule.`;
 
 const dryRunAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } as const;
+
+// ---------------------------------------------------------------------------------------------
+// helloid_list_scripts
+
+/** The most scripts helloid_list_scripts gives the text of in one call. */
+const MAX_SCRIPT_TEXTS = 20;
+
+export const listScripts = defineTool({
+  name: 'helloid_list_scripts',
+  title: 'List the distinct target system scripts',
+  description:
+    'Groups the scripts of the PowerShell target systems by identical text: per distinct script its hash, size and where it is used ' +
+    '(edit path and the number of systems that have it there). Many systems share a script, so this is much smaller than reading every system. ' +
+    `hashes: [..] (up to ${MAX_SCRIPT_TEXTS}) gives those scripts with their text and the systems (IDs and names). To change a shared script everywhere: helloid_plan_bulk_edit ` +
+    'with those systems as items and changes.set [{path, value}] (or changes.text). pathFilter: e.g. ["configuration.scripts.*"] for ' +
+    'the account scripts, ["configuration.permissions*"] for the permission scripts. Changes nothing. Works in every mode.',
+  access: 'read',
+  environment: true,
+  input: {
+    pathFilter: z.array(z.string().min(1)).optional().describe('Only these paths; * matches anything'),
+    hashes: z.array(z.string().min(1)).max(MAX_SCRIPT_TEXTS).optional().describe('Only these scripts, with their text and systems'),
+    ...pagingInput,
+  },
+  output: {
+    total: z.number().describe('Distinct scripts'),
+    offset: z.number(),
+    limit: z.number(),
+    scripts: z.array(
+      z.object({
+        hash: z.string(),
+        lines: z.number(),
+        chars: z.number(),
+        uses: z.array(z.object({ path: z.string(), count: z.number(), systemIds: z.array(z.string()).optional().describe('With hashes') })),
+        text: z.string().optional(),
+      }),
+    ),
+    systems: z.array(z.object({ systemId: z.string(), name: z.string().nullable() })).describe('With hashes: the names of the systems in this page'),
+    couldNotRead: z.array(z.object({ systemId: z.string(), name: z.string().nullable(), error: z.string() })),
+  },
+  annotations: readAnnotations,
+  async handler(call) {
+    const { pathFilter, hashes, offset, limit } = call.args;
+    const wanted = pathMatcher(pathFilter);
+    const { client } = call.environment;
+    const systems = rowsOf(await client.gatewayJson({ path: GATEWAY.targetSystems, query: { showReferenceSystems: true }, signal: call.signal })).filter(
+      (s) => s?.systemId && isPowerShellSystem(s.templateIdentifier),
+    );
+    const couldNotRead: Array<{ systemId: string; name: string | null; error: string }> = [];
+    const read = await inBatches(systems, async (system) => {
+      try {
+        const [configuration, resources] = await Promise.all([
+          client.gatewayJson<Any>({ path: GATEWAY.powershellConfiguration(system.systemId), signal: call.signal }),
+          client.gatewayJson<Any>({ path: GATEWAY.powershellResources(system.systemId), signal: call.signal }).catch(() => null),
+        ]);
+        return { system, scripts: targetScripts({ configuration, resources }) };
+      } catch (error) {
+        call.signal.throwIfAborted();
+        couldNotRead.push({ systemId: String(system.systemId), name: str(system.displayName), error: errorMessage(error) });
+        return { system, scripts: [] };
+      }
+    });
+    const groups = new Map<string, { text: string; uses: Map<string, string[]> }>();
+    for (const { system, scripts } of read) {
+      for (const ref of scripts) {
+        if (typeof ref.script !== 'string' || !ref.script.trim() || !wanted(ref.path)) continue;
+        const hash = sha256(ref.script).slice(0, 12);
+        const group = groups.get(hash) ?? { text: ref.script, uses: new Map<string, string[]>() };
+        groups.set(hash, group);
+        group.uses.set(ref.path, [...(group.uses.get(ref.path) ?? []), String(system.systemId)]);
+      }
+    }
+    const count = (uses: Map<string, string[]>) => [...uses.values()].reduce((n, ids) => n + ids.length, 0);
+    const all = [...groups]
+      .filter(([hash]) => !hashes || hashes.includes(hash))
+      .sort(([a, x], [b, y]) => count(y.uses) - count(x.uses) || a.localeCompare(b));
+    const result = page(all, offset, limit);
+    const scripts = result.items.map(([hash, g]) => ({
+      hash,
+      lines: g.text.split('\n').length,
+      chars: g.text.length,
+      uses: [...g.uses].map(([path, systemIds]) => ({ path, count: systemIds.length, ...(hashes ? { systemIds } : {}) })),
+      ...(hashes ? { text: g.text } : {}),
+    }));
+    const listed = new Set(scripts.flatMap((s) => s.uses.flatMap((u) => u.systemIds ?? [])));
+    return {
+      summary: `${pageText(result, 'distinct script(s)')} ${[...groups.values()].reduce((n, g) => n + count(g.uses), 0)} script(s) in ${systems.length} PowerShell target system(s).${couldNotRead.length ? ` ${couldNotRead.length} system(s) could not be read.` : ''}`,
+      structured: {
+        total: result.total,
+        offset: result.offset,
+        limit: result.limit,
+        scripts,
+        systems: systems.filter((s) => listed.has(String(s.systemId))).map((s) => ({ systemId: String(s.systemId), name: str(s.displayName) })),
+        couldNotRead,
+      },
+    };
+  },
+});
 
 // ---------------------------------------------------------------------------------------------
 // helloid_check_scripts
@@ -1001,6 +1100,7 @@ export const dryRunUniqueness = defineTool({
 });
 
 export const dryRunTools: ToolGroup = [
+  listScripts,
   checkScripts,
   listDryRunPersons,
   previewFieldMapping,

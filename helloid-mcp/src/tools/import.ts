@@ -52,7 +52,7 @@ export interface ImportPlanData {
 
 /** A PlannerEnv on an environment's client; the signal comes from the holder. */
 export function plannerEnv(environment: ResolvedEnvironment, context: AppContext, holder: PlannerHolder, overrides: Partial<PlannerEnv> = {}) {
-  return makeEnv(clientGateway(environment.client, () => holder.signal, () => holder.trace, () => holder.memo, () => holder.listMemo), environment.config.baseUrl, localTimeZone(), { now: context.now, ...overrides });
+  return makeEnv(clientGateway(environment.client, () => holder.signal, () => holder.trace, () => holder.memo, () => holder.listMemo, () => holder.itemMemo), environment.config.baseUrl, localTimeZone(), { now: context.now, ...overrides });
 }
 
 const createdOutput = z.object({
@@ -429,6 +429,7 @@ export const applyPlanTool = defineTool({
             if (created.length) entry.created = created;
           };
           const touches = entry.touches ?? [];
+          holder.itemMemo = { reads: new Map(), wrote: false };
           const before = await Promise.all(touches.map((t) => t.read(env).catch(() => undefined)));
           // Changed by someone else while the plan is applied: this item is not written
           const changed = touches.filter((t, i) => !handled.has(t.key) && t.key in plan.fingerprints && fingerprint(before[i]) !== plan.fingerprints[t.key]);
@@ -478,6 +479,7 @@ export const applyPlanTool = defineTool({
         holder.signal = undefined;
         holder.trace = undefined;
         holder.listMemo = undefined;
+        holder.itemMemo = undefined;
         env.onCreated = undefined;
       }
     });

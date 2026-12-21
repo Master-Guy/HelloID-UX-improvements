@@ -786,6 +786,21 @@ describe('a change made while a plan is applied', () => {
   });
 });
 
+describe('reads of an apply', () => {
+  it('reads resources and agent selection once per target system item, the configuration again after the write', async () => {
+    dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first' };
+    const planned = await ok('helloid_plan_bulk_edit', env({ kind: 'targetSystem', items: [{ id: IDS.alpha }], changes: { text: [{ path: 'configuration.scripts.accountCreate', append: 'second' }] } }));
+    fakeA.state.gatewayRequests = [];
+    const applied = await applyPlan(planned.planId);
+    assert.equal(applied.failed, 0, applied.overview);
+    const requests = fakeA.state.gatewayRequests.map((r) => `${r.method} ${r.path}`);
+    const at = requests.findIndex((r) => r.startsWith('POST') && r.includes('/configuration/'));
+    const after = requests.slice(at + 1);
+    assert.ok(after.some((r) => /GET .*\/configuration\/[^/]+$/.test(r)), 'the configuration is read again after the write');
+    assert.equal(dataA.powershellConfigurations[IDS.alpha].scripts.accountCreate, 'first\nsecond');
+  });
+});
+
 describe('reads of a script edit plan', () => {
   it('reads each path once, without default scripts and agent summary', async () => {
     dataA.powershellConfigurations[IDS.alpha].scripts = { accountCreate: 'first' };

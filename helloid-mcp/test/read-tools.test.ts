@@ -97,8 +97,8 @@ describe('target systems', () => {
       isDisabled: false,
       isReferenceSystem: false,
       entitlementTypes: [
-        { code: 1, type: 'Account', label: 'Account' },
-        { code: 3, type: 'Permission', label: 'Permission' },
+        'Account',
+        'Permission',
       ],
     });
     assert.equal(all.items[2].entitlementTypes.length, 0, 'a system HelloID gives no types for has none');

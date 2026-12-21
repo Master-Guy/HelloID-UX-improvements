@@ -363,3 +363,9 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
     callback as never,
   );
 }
+
+/** Whether an edit path matches one of the patterns (* matches anything); every path without patterns. */
+export function pathMatcher(patterns: string[] | undefined): (path: string) => boolean {
+  const filters = patterns?.map((f) => new RegExp(`^${f.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i'));
+  return (path) => !filters || filters.some((f) => f.test(path));
+}

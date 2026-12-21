@@ -46,9 +46,9 @@ const targetSystemRow = z.object({
   isDisabled: z.boolean().nullable(),
   isReferenceSystem: z.boolean().nullable(),
   entitlementTypes: z
-    .array(entitlementTypeRow)
+    .array(z.string())
     .nullable()
-    .describe('The entitlement types the system has (1 Account, 2 Account Access, 3 Permission); null when HelloID\'s answer could not be read'),
+    .describe('The entitlement types the system has (Account, Account Access, Permission); null when HelloID\'s answer could not be read'),
 });
 
 export const listTargetSystems = defineTool({
@@ -70,7 +70,7 @@ export const listTargetSystems = defineTool({
       templateIdentifier: str(s?.templateIdentifier),
       isDisabled: bool(s?.isDisabled),
       isReferenceSystem: bool(s?.isReferenceSystem),
-      entitlementTypes: entitlementTypesFor(types, s?.systemId),
+      entitlementTypes: entitlementTypesFor(types, s?.systemId)?.map((t) => t.label ?? String(t.code)) ?? null,
     }));
     const result = page(rows, call.args.offset, call.args.limit);
     return { summary: pageText(result, 'target system(s)'), structured: result };

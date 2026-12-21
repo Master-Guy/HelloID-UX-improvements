@@ -63,6 +63,7 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_import_certificate` | Imports a certificate as HelloID's "Import certificate" form does: a PFX (`pfxBase64`, `password`) which HelloID converts to X.509, or X.509 PEM text (`pem`); refused when the name exists | mode `write`, needs a login |
 | `helloid_compare` | Compares two items, or the same item across environments (groups of identical ones); scripts as diffs | mode `read` |
 | `helloid_search_configuration` | Searches the exports (scripts, configuration, mappings, rules, ...) of one or more environments; never secrets | mode `read` |
+| `helloid_list_scripts` | The scripts of the PowerShell target systems grouped by identical text, with where each is used; `hashes` gives texts and the systems (default: only how many), `pathFilter` limits the paths | mode `read` |
 | `helloid_check_scripts` | The static DryRun check of every PowerShell script of the target systems (account, permission, resource and uniqueness scripts): findings with line numbers, and the check's limitations | mode `read` |
 | `helloid_list_dryrun_persons` | The persons to pick for a dry run or a preview (HelloID's search and paging) | mode `read` |
 | `helloid_preview_field_mapping` | The values of a PowerShell system's field mapping for one person and action (saved, given, partly changed or planned mapping); no script runs | mode `read` |
@@ -307,6 +308,7 @@ In Claude Code, the tools are called `mcp__helloid__<tool>`. Let the read tools 
       "mcp__helloid__helloid_plan_publish_rule",
       "mcp__helloid__helloid_compare",
       "mcp__helloid__helloid_search_configuration",
+      "mcp__helloid__helloid_list_scripts",
       "mcp__helloid__helloid_check_scripts",
       "mcp__helloid__helloid_list_dryrun_persons",
       "mcp__helloid__helloid_preview_field_mapping"
