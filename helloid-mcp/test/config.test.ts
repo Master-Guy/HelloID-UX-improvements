@@ -181,6 +181,7 @@ describe('config', () => {
           allowReadSelfService: true,
           allowWriteSelfService: true,
           api: { key: 'fake-key', secret: 'fake-secret' },
+          cache: { enabled: false, maxAgeMinutes: 10, background: true, idleWarmup: true, idleSeconds: 30, autoLogin: true },
           login: { provider: 'Local', username: 'someone@fake.example.test' },
           audit: { dir: 'C:/audit-t' },
           console: { changes: false, refusals: true, errors: true, reads: true },

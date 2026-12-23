@@ -22,7 +22,7 @@ All tools except `helloid_list_environments` and the browser tools take `environ
 | `helloid_list_business_rules`, `helloid_get_business_rule` | Rules overview with their labels (filters `label`, `search`); one rule with conditions, entitlements and condition summary | mode `read` |
 | `helloid_get_business_rules` | Up to 50 rules by ID in one call (4 in parallel); a missing rule is reported in its row; name, state and counts by default, `detail: "full"` for conditions and entitlements | mode `read` |
 | `helloid_list_rule_labels` | The labels ("Categories") of the business rules, with the number of rules and the first rule names; `search` | mode `read` |
-| `helloid_list_entitlements` | All entitlements rules can have | mode `read` |
+| `helloid_list_entitlements` | The entitlements rules can have; search by `name` (wildcards), `systemId`, `type`, `inTargetSystem`; the list is kept in memory, `live: true` reads it again | mode `read` |
 | `helloid_list_toxic_combinations`, `helloid_get_toxic_combination` | Toxic policies | mode `read` |
 | `helloid_list_notifications`, `helloid_get_notification`, `helloid_list_notification_systems`, `helloid_get_notification_system`, `helloid_list_custom_events`, `helloid_get_custom_event` | Notifications, notification systems, custom events | mode `read` |
 | `helloid_list_schedules`, `helloid_get_reconciliation_configuration`, `helloid_get_aggregation_configuration`, `helloid_get_person_lifecycle`, `helloid_get_calculated_layers`, `helloid_list_custom_fields`, `helloid_list_excluded_persons` | The settings the userscript exports | mode `read` |
@@ -208,6 +208,13 @@ The rest of the file:
 | `console.sessions` | A line when an MCP session starts or closes. Default `true`. |
 | `environments.<name>.audit.dir` | Optional: this environment's own audit log folder, instead of `audit.dir`. Calls without an environment (such as `helloid_list_environments`) stay in `audit.dir`. |
 | `environments.<name>.console` | Optional: `changes`, `refusals`, `errors`, `reads` and `requests` for this environment's calls, over the general `console` settings (leave out what stays the same). |
+| `environments.<name>.cache` | Optional: how this environment's big lists (now the entitlement list of `helloid_list_entitlements`) are kept in memory, so a search does not read tens of thousands of rows again. Every key is optional; the defaults are below. A tool's `live: true` always reads from HelloID and replaces the kept list; every answer says `source` (`cache` or `live`), `readAt` and `ageSeconds`. A change in this block (also by `reload`) drops the kept list of that environment. |
+| `cache.enabled` | Default `true`; `false` reads at every call. |
+| `cache.maxAgeMinutes` | A kept list is used until it is this old. Default `30` (1-1440). Changes made in HelloID meanwhile (new entitlements, rule counts) show up after that, or with `live: true`. |
+| `cache.background` | Default `false`. `true`: the server checks every 10 seconds and reads the oldest kept list again once it is older than half of `maxAgeMinutes`, so searches rarely wait for a read. It only refreshes lists a call read earlier, and keeps the old list when a read fails (a line in the console; nothing is tried again for 5 minutes). |
+| `cache.idleWarmup` | Default `false`. `true`: when no tool call has run (or is running) for `cache.idleSeconds`, the server reads the entitlement list of this environment when none is kept yet (read only), so the first search is already fast. A tool call that comes meanwhile shares the read. A failed read is logged and tried again after 5 minutes. With `background` the lists are filled when idle and kept fresh. |
+| `cache.idleSeconds` | The idle time before the warm-up starts. Default `60` (10-3600). |
+| `cache.autoLogin` | Default `false`: `background` and `idleWarmup` only work while the environment has a session, and never log in. `true`: they log in by themselves when the session is gone, which needs `login.password` (without it nothing changes). A login that fails is not tried again for 5 minutes. |
 | `safety.readOnly` | `true` makes every environment `read`, whatever its own mode. `allowEvaluate` and `allowDryRun` still work (they need no mode): set them `false` to stop those. |
 | `environments.<name>` | One entry per HelloID environment. The name (letters, digits, `-`, `_`) is what you and Claude use in every tool call. |
 | `.baseUrl` | The portal, e.g. `https://customer.helloid.com` (host only, no path). |

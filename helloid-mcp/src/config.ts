@@ -90,6 +90,24 @@ export function expandPassword(value: string, field: string, env: NodeJS.Process
   return /^%[^%]+%$/.test(value) ? expandVars(value, field, env) : value;
 }
 
+export const DEFAULT_CACHE = { enabled: true, maxAgeMinutes: 30, background: false, idleWarmup: false, idleSeconds: 60, autoLogin: false };
+
+const cacheSchema = z
+  .strictObject({
+    /** Keep the lists; false reads them at every call. */
+    enabled: z.boolean().default(true),
+    /** A kept list is used until it is this old. */
+    maxAgeMinutes: z.number().int().min(1).max(1440).default(30),
+    /** Read the kept list again in the background, from half the maximum age. */
+    background: z.boolean().default(false),
+    /** After idleSeconds without a tool call, read the list when none is kept yet (read only), to fill the cache. */
+    idleWarmup: z.boolean().default(false),
+    idleSeconds: z.number().int().min(10).max(3600).default(60),
+    /** Let the background refresh and the idle warm-up log in (login.password only) when the session is gone. Default: they only work while there is a session. */
+    autoLogin: z.boolean().default(false),
+  })
+  .default(DEFAULT_CACHE);
+
 const environmentSchema = z.strictObject({
   baseUrl: httpUrl,
   gatewayUrl: httpUrl.nullable().default(null),
@@ -116,6 +134,8 @@ const environmentSchema = z.strictObject({
   allowWriteSelfService: z.boolean().default(false),
   api: apiSchema.optional(),
   login: loginSchema.optional(),
+  /** Big lists of this environment (the entitlements) kept in memory; a tool's live input reads them again. */
+  cache: cacheSchema,
   /** This environment's audit folder, instead of audit.dir. */
   audit: z.strictObject({ dir: z.string().min(1) }).optional(),
   /** This environment's console settings, over those of console. */

@@ -17,6 +17,8 @@ import type { FetchLike } from './helloid/client.ts';
 import { ExportStore } from './helloid/exports.ts';
 import { SessionStore } from './helloid/session.ts';
 import { errorMessage, type Logger, stderrLogger } from './log.ts';
+import { startBackgroundRefresh } from './tools/list-cache.ts';
+import { warmEntitlements } from './tools/rules.ts';
 import { listenToConsole } from './reload.ts';
 import { EnvironmentLocks, PlanStore } from './safety.ts';
 import { type AppContext, makeClientFactory } from './tools/context.ts';
@@ -235,6 +237,7 @@ export async function startServer(config: Config, options: ServerOptions = {}): 
   port = (httpServer.address() as AddressInfo).port;
   const host = config.server.host.includes(':') ? `[${config.server.host}]` : config.server.host;
 
+  const stopRefresh = startBackgroundRefresh(context.now, logger, () => warmEntitlements(context));
   let closing: Promise<void> | undefined;
   return {
     url: `http://${host}:${port}/mcp`,
@@ -242,6 +245,7 @@ export async function startServer(config: Config, options: ServerOptions = {}): 
     context,
     sessionCount: () => transports.size,
     close() {
+      stopRefresh();
       closing ??= (async () => {
         for (const transport of [...transports.values()]) await transport.close().catch(() => {});
         for (const server of [...servers.values()]) await server.close().catch(() => {});

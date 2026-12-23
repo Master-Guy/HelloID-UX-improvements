@@ -1,22 +1,30 @@
 // Read tools for business rules, entitlements and toxic combinations (toxic policies).
 
 import { z } from 'zod';
+import { DEFAULT_CACHE } from '../config.ts';
 import { cachebust, GATEWAY, TAKE_ALL } from '../helloid/endpoints.ts';
 import { ENTITLEMENT_TYPES, NotFoundError, rowsOf } from '../helloid/exports.ts';
 import {
   bool,
   defineTool,
   exporterFor,
+  exporterForEnvironment,
   num,
   page,
   pageOutput,
   pageText,
   pagingInput,
+  pathMatcher,
   readAnnotations,
+  resolveEnvironment,
   str,
+  type ToolCall,
   type ToolGroup,
 } from './helpers.ts';
 import type { ResolvedEnvironment } from './helpers.ts';
+import type { AppContext } from './context.ts';
+import { ageText, type CacheSettings, hasList, idleMs, listOf, RETRY_AFTER_FAILURE_MS } from './list-cache.ts';
+import { errorMessage } from '../log.ts';
 
 /** The rules overview, all rules (published and draft), as HelloID's Business rules page reads it. */
 export async function readRulesOverview(environment: ResolvedEnvironment, now: () => number, signal?: AbortSignal): Promise<any[]> {
@@ -128,36 +136,141 @@ const entitlementRow = z.object({
   ruleCount: z.number().nullable(),
 });
 
+type EntitlementRow = z.infer<typeof entitlementRow>;
+
+/** Reads the whole entitlement list of an environment and maps it to rows (slow with tens of thousands). */
+async function readEntitlementRows(environment: ResolvedEnvironment, context: AppContext, signal?: AbortSignal): Promise<EntitlementRow[]> {
+  const exporter = exporterForEnvironment(environment, context, signal);
+  const [answer, systems] = await Promise.all([
+    exporter.reader.get(GATEWAY.entitlements, { skip: 0, take: TAKE_ALL }),
+    exporter.fetchSystems().catch(() => []),
+  ]);
+  const names = new Map<unknown, string | null>(systems.map((s) => [s?.systemId, str(s?.displayName)]));
+  return rowsOf(answer).map((e) => ({
+    entitlementId: str(e?.entitlementId),
+    systemId: str(e?.systemIdentifier),
+    systemName: names.get(e?.systemIdentifier) ?? null,
+    type: typeName(e?.type),
+    displayName: str(e?.displayName),
+    permissionDefinitionDisplayName: str(e?.permissionDefinitionDisplayName),
+    inTargetSystem: bool(e?.inTargetSystem),
+    ruleCount: num(e?.ruleCount),
+  }));
+}
+
+const entitlementKey = (environment: string) => `${environment}|entitlements`;
+const warmFailedUntil = new Map<string, number>();
+
+/** The environment's cache settings, read when needed (a reload of config.json applies). */
+const cacheOf = (context: AppContext, name: string) => () => context.config.environments[name]?.cache ?? DEFAULT_CACHE;
+
+/**
+ * The background work may use the session only: with cache.autoLogin it logs in by itself (login.password only),
+ * otherwise it waits for a session. False: nothing is read now.
+ */
+const backgroundReady = (environment: ResolvedEnvironment, settings: () => CacheSettings) => async (): Promise<boolean> => {
+  if (environment.session.state !== 'logged-in') {
+    if (!settings().autoLogin || !environment.client.logsInByItself) return false;
+    await environment.client.ensureSession();
+  }
+  return environment.session.state === 'logged-in';
+};
+
+/**
+ * The idle warm-up: reads the entitlement list of one environment that has cache.idleWarmup, no kept list yet and a
+ * session (with cache.autoLogin and login.password: it logs in), once no tool call has run for its cache.idleSeconds.
+ * Read only. Returns the environment read, or null when there was nothing to do.
+ */
+export async function warmEntitlements(context: AppContext): Promise<string | null> {
+  for (const name of Object.keys(context.config.environments)) {
+    const settings = cacheOf(context, name);
+    const wanted = settings();
+    if (!wanted.enabled || !wanted.idleWarmup || idleMs(context.now()) < wanted.idleSeconds * 1000) continue;
+    if ((warmFailedUntil.get(name) ?? 0) > context.now()) continue;
+    const environment = resolveEnvironment(context, name);
+    if (hasList(entitlementKey(name), environment.client)) continue;
+    const ready = backgroundReady(environment, settings);
+    try {
+      if (!(await ready())) continue;
+      await listOf(settings, entitlementKey(name), environment.client, context.now, false, (signal) => readEntitlementRows(environment, context, signal), undefined, ready);
+      return name;
+    } catch (error) {
+      warmFailedUntil.set(name, context.now() + RETRY_AFTER_FAILURE_MS);
+      context.logger.warn(`Idle warm-up of the entitlements of '${name}' failed (tried again in 5 minutes): ${errorMessage(error)}`);
+      return null;
+    }
+  }
+  return null;
+}
+
+/** A search text as a matcher: "*" is a wildcard; without one the text may be anywhere in the name. */
+const nameMatcher = (text: string | undefined) => pathMatcher(text === undefined ? undefined : [text.includes('*') ? text : `*${text}*`]);
+
 export const listEntitlements = defineTool({
   name: 'helloid_list_entitlements',
-  title: 'List entitlements',
+  title: 'List and search entitlements',
   description:
-    'Lists all entitlements business rules can have (/service/rules/api/entitlements): ID, target system, type, name, ' +
-    'whether it is still in the target system, and the number of rules, in pages. helloid_report_rules_for_entitlement ' +
-    'gives the rules of one. Changes nothing. Works in every mode.',
+    'Lists the entitlements business rules can have (/service/rules/api/entitlements): ID, target system, type, name, ' +
+    'whether it is still in the target system, and the number of rules, in pages. To find one, give name (case-insensitive; ' +
+    '* is a wildcard, without one the text may be anywhere in the name; matches the display name or the permission name), and ' +
+    'systemId, type or inTargetSystem to narrow it: only the matching rows come back. An environment can have tens of ' +
+    'thousands of entitlements: filter. The full list is kept in memory (cache.maxAgeMinutes, 30 by default) so a repeated ' +
+    'search is fast; the answer says where it came from and how old it is, and live=true reads it from HelloID again now. ' +
+    'helloid_report_rules_for_entitlement gives the rules of one. Changes nothing. Works in every mode.',
   access: 'read',
   environment: true,
-  input: { ...pagingInput },
-  output: pageOutput(entitlementRow, 'The entitlements'),
+  input: {
+    name: z.string().min(1).optional().describe('Search text for the entitlement name (display name or permission name); * is a wildcard; case-insensitive'),
+    systemId: z.string().min(1).optional().describe('Only the entitlements of this target system (helloid_list_target_systems)'),
+    type: z.string().min(1).optional().describe('Only this type: Account, AccountAccess or Permission'),
+    inTargetSystem: z.boolean().optional().describe('true: only those still in the target system; false: only those that are gone'),
+    live: z.boolean().default(false).describe('true: read the list from HelloID now instead of the kept copy (use when the data must be current)'),
+    ...pagingInput,
+  },
+  output: {
+    ...pageOutput(entitlementRow, 'The entitlements'),
+    source: z.enum(['cache', 'live']).describe('cache: the kept copy; live: read from HelloID for this call'),
+    readAt: z.string().describe('When the list was read from HelloID (ISO time)'),
+    ageSeconds: z.number().describe('How old the list is'),
+    listSize: z.number().describe('The number of entitlements in the whole environment, before filtering'),
+  },
   annotations: readAnnotations,
   async handler(call, context) {
-    const exporter = exporterFor(call, context);
-    const [answer, systems] = await Promise.all([
-      exporter.reader.get(GATEWAY.entitlements, { skip: 0, take: TAKE_ALL }),
-      exporter.fetchSystems().catch(() => []),
-    ]);
-    const rows = rowsOf(answer).map((e) => ({
-      entitlementId: str(e?.entitlementId),
-      systemId: str(e?.systemIdentifier),
-      systemName: str(systems.find((s) => s?.systemId === e?.systemIdentifier)?.displayName),
-      type: typeName(e?.type),
-      displayName: str(e?.displayName),
-      permissionDefinitionDisplayName: str(e?.permissionDefinitionDisplayName),
-      inTargetSystem: bool(e?.inTargetSystem),
-      ruleCount: num(e?.ruleCount),
-    }));
+    const { name, systemId, type, inTargetSystem, live } = call.args;
+    const listed = await listOf(
+      cacheOf(context, call.environment.name),
+      entitlementKey(call.environment.name),
+      call.environment.client,
+      context.now,
+      live,
+      (signal) => readEntitlementRows(call.environment, context, signal),
+      call.signal,
+      backgroundReady(call.environment, cacheOf(context, call.environment.name)),
+    );
+    const matches = nameMatcher(name);
+    const wantedType = type?.replace(/\s+/g, '').toLowerCase();
+    const rows = listed.rows.filter(
+      (e) =>
+        (name === undefined || matches(e.displayName ?? '') || matches(e.permissionDefinitionDisplayName ?? '')) &&
+        (systemId === undefined || e.systemId === systemId) &&
+        (wantedType === undefined || (e.type ?? '').toLowerCase() === wantedType) &&
+        (inTargetSystem === undefined || e.inTargetSystem === inTargetSystem),
+    );
     const result = page(rows, call.args.offset, call.args.limit);
-    return { summary: pageText(result, 'entitlement(s)'), structured: result };
+    const age = context.now() - listed.at;
+    const filtered = rows.length !== listed.rows.length;
+    return {
+      summary:
+        `${pageText(result, 'entitlement(s)')}${filtered ? ` (of ${listed.rows.length} in the environment)` : ''} ` +
+        (listed.source === 'cache' ? `From the kept list, read ${ageText(age)} ago; live=true reads it again.` : 'Read from HelloID now.'),
+      structured: {
+        ...result,
+        source: listed.source,
+        readAt: new Date(listed.at).toISOString(),
+        ageSeconds: Math.round(age / 1000),
+        listSize: listed.rows.length,
+      },
+    };
   },
 });
 

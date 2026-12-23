@@ -2,6 +2,7 @@
 // errors as tool results (isError) and structured output. A tool is a ToolDefinition; register()
 // turns it into an MCP tool.
 
+import { callEnded, callStarted } from './list-cache.ts';
 import { clearSearchCache } from './search-cache.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ServerNotification, ServerRequest, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
@@ -273,7 +274,7 @@ export function callTrace(
 export function register(server: McpServer, context: AppContext, tool: ToolDefinition<any, any, any>): void {
   const inputShape: Shape = tool.environment ? { environment: environmentArgument, ...tool.input } : tool.input;
 
-  const callback = async (args: Record<string, unknown>, extra: Extra): Promise<CallToolResult> => {
+  const run = async (args: Record<string, unknown>, extra: Extra): Promise<CallToolResult> => {
     const sessionId = extra.sessionId;
     const environmentName = tool.environment ? String(args.environment) : null;
     const changes: AuditChange[] = [];
@@ -349,6 +350,15 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
       return errorResult('Refused: the audit log could not be written, so this answer (it has unmasked secrets) is not given. Check audit.dir in config.json.');
     }
     return response;
+  };
+  // (the cache's idle warm-up waits for the calls to end)
+  const callback = async (args: Record<string, unknown>, extra: Extra): Promise<CallToolResult> => {
+    callStarted(context.now());
+    try {
+      return await run(args, extra);
+    } finally {
+      callEnded(context.now());
+    }
   };
 
   server.registerTool(

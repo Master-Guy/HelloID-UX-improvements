@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Config } from '../src/config.ts';
+import { clearListCache } from '../src/tools/list-cache.ts';
+import { warmEntitlements } from '../src/tools/rules.ts';
 import { type FakeHelloId, startFakeHelloId } from './fake-helloid.ts';
 import { type Fixture, IDS, installFixtures, loadFixture } from './fixture-routes.ts';
 import { auditText, callOk, callTool, logIn, makeConfig, removeDir, resultText, type TestServer, startTestServer, tempDir } from './helpers.ts';
@@ -256,6 +258,45 @@ describe('business rules, entitlements and toxic combinations', () => {
         ['Account', 'Account', 'Beta Cloud'],
       ],
     );
+  });
+
+  it('searches entitlements by name, system and type, and keeps the list until live=true', async () => {
+    clearListCache();
+    const reads = () => requests('/service/rules/api/entitlements').length;
+    const before = reads();
+    const found = await callOk(client, 'helloid_list_entitlements', { environment: 'training', name: 'group sa' });
+    assert.deepEqual(found.items.map((e: any) => e.displayName), ['Group Sales']);
+    assert.equal(found.source, 'live');
+    assert.equal(found.listSize, 4);
+    assert.equal(reads(), before + 1);
+
+    const wild = await callOk(client, 'helloid_list_entitlements', { environment: 'training', name: 'acc*ess' });
+    assert.deepEqual(wild.items.map((e: any) => e.displayName), ['Account Access']);
+    assert.equal(wild.source, 'cache');
+    const typed = await callOk(client, 'helloid_list_entitlements', { environment: 'training', type: 'account access', systemId: IDS.alpha });
+    assert.equal(typed.total, 1);
+    const none = await callOk(client, 'helloid_list_entitlements', { environment: 'training', name: 'nothing like this' });
+    assert.equal(none.total, 0);
+    assert.equal(reads(), before + 1, 'the kept list served the other searches');
+
+    const again = await callOk(client, 'helloid_list_entitlements', { environment: 'training', name: 'group', live: true });
+    assert.equal(again.source, 'live');
+    assert.equal(reads(), before + 2);
+  });
+
+  it('fills the entitlement list when idle, only for environments with cache.idleWarmup', async () => {
+    clearListCache();
+    const context = server.running.context;
+    const reads = () => requests('/service/rules/api/entitlements').length;
+    const before = reads();
+    assert.equal(await warmEntitlements(context), null, 'cache.idleWarmup is off by default');
+    context.config.environments.training!.cache = { enabled: true, maxAgeMinutes: 30, background: false, idleWarmup: true, idleSeconds: 0, autoLogin: false };
+    assert.equal(await warmEntitlements(context), 'training');
+    assert.equal(reads(), before + 1);
+    assert.equal(await warmEntitlements(context), null, 'already kept');
+    const found = await callOk(client, 'helloid_list_entitlements', { environment: 'training', name: 'group' });
+    assert.deepEqual([found.source, found.total], ['cache', 1]);
+    assert.equal(reads(), before + 1);
   });
 
   it('lists and gets toxic combinations with their entitlements', async () => {

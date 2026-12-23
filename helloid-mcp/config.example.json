@@ -34,6 +34,7 @@
       "allowReadSelfService": false,
       "allowWriteSelfService": false,
       "api": { "key": "REPLACE-WITH-THE-API-KEY", "secret": "REPLACE-WITH-THE-API-SECRET" },
+      "cache": { "enabled": true, "maxAgeMinutes": 30, "background": false, "idleWarmup": false, "idleSeconds": 60, "autoLogin": false },
       "login": { "provider": "Local", "providerGuid": "00000000-0000-0000-0000-000000000000", "username": "someone", "password": "%HELLOID_TRAINING_PASSWORD%" }
     }
   }
