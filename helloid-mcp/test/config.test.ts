@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ConfigError, expandVars, isLoopbackHost, loadConfig, parseConfig } from '../src/config.ts';
+import { ConfigError, configWarnings, expandVars, isLoopbackHost, loadConfig, parseConfig } from '../src/config.ts';
 import { removeDir, tempDir } from './helpers.ts';
 
 const env = { LOCALAPPDATA: 'C:\\Users\\someone\\AppData\\Local' };
@@ -241,5 +241,26 @@ describe('config', () => {
     } finally {
       removeDir(dir);
     }
+  });
+});
+
+describe('config warnings', () => {
+  const base = (cache: Record<string, unknown>, login?: Record<string, unknown>) =>
+    parseConfig({
+      auth: { bearerToken: 'x'.repeat(32) },
+      environments: { t: { baseUrl: 'https://a.example.test', mode: 'read', cache, ...(login ? { login } : {}) } },
+    });
+
+  it('warns about autoLogin without login.password, or without anything that could log in', () => {
+    const noPassword = configWarnings(base({ autoLogin: true, background: true }, { provider: 'Local', username: 'u' }));
+    assert.equal(noPassword.length, 1);
+    assert.match(noPassword[0]!, /'t'.*autoLogin.*login\.password/);
+    assert.match(configWarnings(base({ autoLogin: true }, { provider: 'Local', username: 'u', password: 'p' }))[0]!, /neither cache\.background nor cache\.idleWarmup/);
+    assert.match(configWarnings(base({ autoLogin: true, enabled: false, idleWarmup: true }, { provider: 'Local', username: 'u', password: 'p' }))[0]!, /cache\.enabled is false/);
+  });
+
+  it('has no warnings for a working or unused setting', () => {
+    assert.deepEqual(configWarnings(base({ autoLogin: true, idleWarmup: true }, { provider: 'Local', username: 'u', password: 'p' })), []);
+    assert.deepEqual(configWarnings(base({})), []);
   });
 });

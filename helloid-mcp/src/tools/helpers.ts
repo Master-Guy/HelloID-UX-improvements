@@ -2,7 +2,7 @@
 // errors as tool results (isError) and structured output. A tool is a ToolDefinition; register()
 // turns it into an MCP tool.
 
-import { callEnded, callStarted } from './list-cache.ts';
+import { callEnded, callStarted, dropLists } from './list-cache.ts';
 import { clearSearchCache } from './search-cache.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ServerNotification, ServerRequest, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
@@ -318,9 +318,14 @@ export function register(server: McpServer, context: AppContext, tool: ToolDefin
         },
       };
       // (also before a change that then fails halfway)
-      if (tool.annotations?.readOnlyHint === false) clearSearchCache();
+      const drop = () => {
+        clearSearchCache();
+        // (the kept list of the business rules is no longer right after a change; the entitlements stay)
+        dropLists('|rules');
+      };
+      if (tool.annotations?.readOnlyHint === false) drop();
       const outcome = await tool.handler(call as never, context).finally(() => {
-        if (tool.annotations?.readOnlyHint === false) clearSearchCache();
+        if (tool.annotations?.readOnlyHint === false) drop();
       });
       summary = outcome.summary;
       strict = outcome.strictAudit === true;

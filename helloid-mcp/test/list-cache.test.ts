@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
-import { type CacheSettings, clearListCache, listOf, refreshOldest, startBackgroundRefresh } from '../src/tools/list-cache.ts';
+import { type CacheSettings, clearListCache, dropLists, listOf, refreshOldest, startBackgroundRefresh } from '../src/tools/list-cache.ts';
 
 const MIN = 60_000;
 const logger = { info() {}, warn() {}, error() {} };
@@ -33,6 +33,14 @@ describe('list cache', () => {
     const stale = await listOf(settings, 'a', owner, now, false, read);
     assert.equal(stale.source, 'live');
     assert.deepEqual(stale.rows, [2]);
+  });
+
+  it('drops the lists whose key ends with the suffix, and only those', async () => {
+    await listOf(settings, 'a|rules', owner, now, false, read);
+    await listOf(settings, 'a|entitlements', owner, now, false, read);
+    dropLists('|rules');
+    assert.equal((await listOf(settings, 'a|rules', owner, now, false, read)).source, 'live');
+    assert.equal((await listOf(settings, 'a|entitlements', owner, now, false, read)).source, 'cache');
   });
 
   it('uses the maximum age of the environment', async () => {

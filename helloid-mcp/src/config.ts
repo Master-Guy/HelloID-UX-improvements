@@ -242,6 +242,21 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env):
   return config;
 }
 
+/** Settings that are valid but do nothing, for the console at startup and after a reload. */
+export function configWarnings(config: Config): string[] {
+  const warnings: string[] = [];
+  for (const [name, environment] of Object.entries(config.environments)) {
+    const { cache } = environment;
+    if (!cache.autoLogin) continue;
+    if (!environment.login?.password) {
+      warnings.push(`environment '${name}': cache.autoLogin is true but login.password is not set, so the background refresh and the idle warm-up never log in (they only work while there is a session).`);
+    }
+    if (!cache.enabled) warnings.push(`environment '${name}': cache.autoLogin is true but cache.enabled is false, so nothing is kept or read in the background.`);
+    else if (!cache.background && !cache.idleWarmup) warnings.push(`environment '${name}': cache.autoLogin is true but neither cache.background nor cache.idleWarmup is, so nothing logs in.`);
+  }
+  return warnings;
+}
+
 /** Reads and validates config.json. */
 export function loadConfig(path: string = DEFAULT_CONFIG_PATH, env: NodeJS.ProcessEnv = process.env): Config {
   let text: string;

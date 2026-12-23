@@ -6,7 +6,7 @@ import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Config } from '../src/config.ts';
 import { clearListCache } from '../src/tools/list-cache.ts';
-import { warmEntitlements } from '../src/tools/rules.ts';
+import { warmLists } from '../src/tools/rules.ts';
 import { type FakeHelloId, startFakeHelloId } from './fake-helloid.ts';
 import { type Fixture, IDS, installFixtures, loadFixture } from './fixture-routes.ts';
 import { auditText, callOk, callTool, logIn, makeConfig, removeDir, resultText, type TestServer, startTestServer, tempDir } from './helpers.ts';
@@ -260,6 +260,21 @@ describe('business rules, entitlements and toxic combinations', () => {
     );
   });
 
+  it('keeps the business rules list until live=true', async () => {
+    clearListCache();
+    const overview = () => fake.state.gatewayRequests.filter((r) => r.path === '/service/rules/api/rules/overview').length;
+    const before = overview();
+    const first = await callOk(client, 'helloid_list_business_rules', { environment: 'training' });
+    assert.equal(first.source, 'live');
+    const second = await callOk(client, 'helloid_list_business_rules', { environment: 'training', search: 'employees' });
+    assert.equal(second.source, 'cache');
+    assert.ok(second.total >= 1);
+    assert.equal(overview(), before + 1);
+    const again = await callOk(client, 'helloid_list_business_rules', { environment: 'training', live: true });
+    assert.equal(again.source, 'live');
+    assert.equal(overview(), before + 2);
+  });
+
   it('searches entitlements by name, system and type, and keeps the list until live=true', async () => {
     clearListCache();
     const reads = () => requests('/service/rules/api/entitlements').length;
@@ -289,11 +304,12 @@ describe('business rules, entitlements and toxic combinations', () => {
     const context = server.running.context;
     const reads = () => requests('/service/rules/api/entitlements').length;
     const before = reads();
-    assert.equal(await warmEntitlements(context), null, 'cache.idleWarmup is off by default');
+    assert.equal(await warmLists(context), null, 'cache.idleWarmup is off by default');
     context.config.environments.training!.cache = { enabled: true, maxAgeMinutes: 30, background: false, idleWarmup: true, idleSeconds: 0, autoLogin: false };
-    assert.equal(await warmEntitlements(context), 'training');
+    assert.equal(await warmLists(context), 'training entitlements');
     assert.equal(reads(), before + 1);
-    assert.equal(await warmEntitlements(context), null, 'already kept');
+    assert.equal(await warmLists(context), 'training rules');
+    assert.equal(await warmLists(context), null, 'already kept');
     const found = await callOk(client, 'helloid_list_entitlements', { environment: 'training', name: 'group' });
     assert.deepEqual([found.source, found.total], ['cache', 1]);
     assert.equal(reads(), before + 1);

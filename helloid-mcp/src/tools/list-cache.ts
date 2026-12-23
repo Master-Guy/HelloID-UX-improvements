@@ -71,6 +71,11 @@ export function clearListCache(): void {
   entries = new Map();
 }
 
+/** Drops the kept lists whose key ends with suffix ("|rules": the rules of every environment; after a change made through this server). */
+export function dropLists(suffix: string): void {
+  for (const key of [...entries.keys()]) if (key.endsWith(suffix)) entries.delete(key);
+}
+
 /** "3 minutes" / "45 seconds" for how old a list is. */
 export function ageText(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

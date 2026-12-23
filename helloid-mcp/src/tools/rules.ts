@@ -69,24 +69,37 @@ export const listBusinessRules = defineTool({
     'persons in the last evaluation, in pages. label: only rules with this label (exact; helloid_list_rule_labels lists them); ' +
     'search: only rules whose name contains this text (case-insensitive). helloid_get_business_rule gives one rule with its ' +
     'conditions and entitlements. ' +
+    'The list is kept in memory (cache.maxAgeMinutes, 30 by default; every change made through this server drops it); ' +
+    'the answer says where it came from and how old it is, and live=true reads it from HelloID again now. ' +
     'Changes nothing. Works in every mode.',
   access: 'read',
   environment: true,
   input: {
     label: z.string().min(1).optional().describe('Only rules with this label (exact)'),
     search: z.string().optional().describe('Only rules whose name contains this text (case-insensitive)'),
+    live: z.boolean().default(false).describe('true: read the rules from HelloID now instead of the kept copy (use when the data must be current)'),
     ...pagingInput,
   },
-  output: pageOutput(ruleRow, 'The business rules'),
+  output: {
+    ...pageOutput(ruleRow, 'The business rules'),
+    source: z.enum(['cache', 'live']).describe('cache: the kept copy; live: read from HelloID for this call'),
+    readAt: z.string().describe('When the rules were read from HelloID (ISO time)'),
+    ageSeconds: z.number().describe('How old the list is'),
+  },
   annotations: readAnnotations,
   async handler(call, context) {
     const { label } = call.args;
     const search = call.args.search?.trim().toLocaleLowerCase();
-    const rows = (await readRulesOverview(call.environment, context.now, call.signal))
+    const listed = await keptList('rules', call, context, call.args.live);
+    const rows = listed.rows
       .map(toRuleRow)
       .filter((r) => (label === undefined || r.categories.includes(label)) && (!search || (r.name ?? '').toLocaleLowerCase().includes(search)));
     const result = page(rows, call.args.offset, call.args.limit);
-    return { summary: pageText(result, 'business rule(s)'), structured: result };
+    const age = context.now() - listed.at;
+    return {
+      summary: `${pageText(result, 'business rule(s)')} ` + (listed.source === 'cache' ? `From the kept list, read ${ageText(age)} ago; live=true reads it again.` : 'Read from HelloID now.'),
+      structured: { ...result, source: listed.source, readAt: new Date(listed.at).toISOString(), ageSeconds: Math.round(age / 1000) },
+    };
   },
 });
 
@@ -158,7 +171,13 @@ async function readEntitlementRows(environment: ResolvedEnvironment, context: Ap
   }));
 }
 
-const entitlementKey = (environment: string) => `${environment}|entitlements`;
+/** The lists kept per environment: how each is read. */
+const LISTS = {
+  entitlements: readEntitlementRows as (environment: ResolvedEnvironment, context: AppContext, signal?: AbortSignal) => Promise<unknown[]>,
+  rules: ((environment, context, signal) => readRulesOverview(environment, context.now, signal)) as (environment: ResolvedEnvironment, context: AppContext, signal?: AbortSignal) => Promise<unknown[]>,
+};
+type ListKind = keyof typeof LISTS;
+const listKey = (environment: string, kind: ListKind) => `${environment}|${kind}`;
 const warmFailedUntil = new Map<string, number>();
 
 /** The environment's cache settings, read when needed (a reload of config.json applies). */
@@ -176,28 +195,45 @@ const backgroundReady = (environment: ResolvedEnvironment, settings: () => Cache
   return environment.session.state === 'logged-in';
 };
 
+/** A kept list (entitlements or business rules) of the call's environment, read when it is not kept or too old (or live). */
+async function keptList<K extends ListKind>(kind: K, call: ToolCall<unknown, true>, context: AppContext, live: boolean) {
+  const settings = cacheOf(context, call.environment.name);
+  return listOf(
+    settings,
+    listKey(call.environment.name, kind),
+    call.environment.client,
+    context.now,
+    live,
+    (signal) => LISTS[kind](call.environment, context, signal) as Promise<any[]>,
+    call.signal,
+    backgroundReady(call.environment, settings),
+  );
+}
+
 /**
- * The idle warm-up: reads the entitlement list of one environment that has cache.idleWarmup, no kept list yet and a
- * session (with cache.autoLogin and login.password: it logs in), once no tool call has run for its cache.idleSeconds.
- * Read only. Returns the environment read, or null when there was nothing to do.
+ * The idle warm-up: reads the lists (entitlements, business rules) of one environment that has cache.idleWarmup, no kept
+ * list yet and a session (with cache.autoLogin and login.password: it logs in), once no tool call has run for its
+ * cache.idleSeconds. Read only. Returns what it read ("<environment> <list>"), or null when there was nothing to do.
  */
-export async function warmEntitlements(context: AppContext): Promise<string | null> {
+export async function warmLists(context: AppContext): Promise<string | null> {
   for (const name of Object.keys(context.config.environments)) {
     const settings = cacheOf(context, name);
     const wanted = settings();
     if (!wanted.enabled || !wanted.idleWarmup || idleMs(context.now()) < wanted.idleSeconds * 1000) continue;
-    if ((warmFailedUntil.get(name) ?? 0) > context.now()) continue;
     const environment = resolveEnvironment(context, name);
-    if (hasList(entitlementKey(name), environment.client)) continue;
-    const ready = backgroundReady(environment, settings);
-    try {
-      if (!(await ready())) continue;
-      await listOf(settings, entitlementKey(name), environment.client, context.now, false, (signal) => readEntitlementRows(environment, context, signal), undefined, ready);
-      return name;
-    } catch (error) {
-      warmFailedUntil.set(name, context.now() + RETRY_AFTER_FAILURE_MS);
-      context.logger.warn(`Idle warm-up of the entitlements of '${name}' failed (tried again in 5 minutes): ${errorMessage(error)}`);
-      return null;
+    for (const kind of Object.keys(LISTS) as ListKind[]) {
+      const key = listKey(name, kind);
+      if ((warmFailedUntil.get(key) ?? 0) > context.now() || hasList(key, environment.client)) continue;
+      const ready = backgroundReady(environment, settings);
+      try {
+        if (!(await ready())) continue;
+        await listOf(settings, key, environment.client, context.now, false, (signal) => LISTS[kind](environment, context, signal) as Promise<any[]>, undefined, ready);
+        return `${name} ${kind}`;
+      } catch (error) {
+        warmFailedUntil.set(key, context.now() + RETRY_AFTER_FAILURE_MS);
+        context.logger.warn(`Idle warm-up of the ${kind} of '${name}' failed (tried again in 5 minutes): ${errorMessage(error)}`);
+        return null;
+      }
     }
   }
   return null;
@@ -237,16 +273,7 @@ export const listEntitlements = defineTool({
   annotations: readAnnotations,
   async handler(call, context) {
     const { name, systemId, type, inTargetSystem, live } = call.args;
-    const listed = await listOf(
-      cacheOf(context, call.environment.name),
-      entitlementKey(call.environment.name),
-      call.environment.client,
-      context.now,
-      live,
-      (signal) => readEntitlementRows(call.environment, context, signal),
-      call.signal,
-      backgroundReady(call.environment, cacheOf(context, call.environment.name)),
-    );
+    const listed = await keptList('entitlements', call, context, live);
     const matches = nameMatcher(name);
     const wantedType = type?.replace(/\s+/g, '').toLowerCase();
     const rows = listed.rows.filter(

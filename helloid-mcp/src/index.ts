@@ -10,7 +10,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { AuditLog, type AuditWriter, environmentDirs } from './audit.ts';
 import { authenticateCaller } from './auth/caller.ts';
-import { type Config, ConfigError, loadConfig } from './config.ts';
+import { type Config, ConfigError, configWarnings, loadConfig } from './config.ts';
 import { BrowserService, type ChromeDriver } from './helloid/browser.ts';
 import { DirectChrome } from './helloid/chrome.ts';
 import type { FetchLike } from './helloid/client.ts';
@@ -18,7 +18,7 @@ import { ExportStore } from './helloid/exports.ts';
 import { SessionStore } from './helloid/session.ts';
 import { errorMessage, type Logger, stderrLogger } from './log.ts';
 import { startBackgroundRefresh } from './tools/list-cache.ts';
-import { warmEntitlements } from './tools/rules.ts';
+import { warmLists } from './tools/rules.ts';
 import { listenToConsole } from './reload.ts';
 import { EnvironmentLocks, PlanStore } from './safety.ts';
 import { type AppContext, makeClientFactory } from './tools/context.ts';
@@ -237,7 +237,7 @@ export async function startServer(config: Config, options: ServerOptions = {}): 
   port = (httpServer.address() as AddressInfo).port;
   const host = config.server.host.includes(':') ? `[${config.server.host}]` : config.server.host;
 
-  const stopRefresh = startBackgroundRefresh(context.now, logger, () => warmEntitlements(context));
+  const stopRefresh = startBackgroundRefresh(context.now, logger, () => warmLists(context));
   let closing: Promise<void> | undefined;
   return {
     url: `http://${host}:${port}/mcp`,
@@ -289,6 +289,7 @@ async function main(): Promise<void> {
   const running = await startServer(config);
   stderrLogger.info(`${SERVER_NAME} ${SERVER_VERSION} listening on ${running.url}`);
   stderrLogger.info(`Audit log: ${config.audit.dir}`);
+  for (const warning of configWarnings(config)) stderrLogger.warn(warning);
   stderrLogger.info('Type "reload" to read config.json again, "status" or "help".');
   listenToConsole(running.context, stderrLogger, running.sessionCount);
 

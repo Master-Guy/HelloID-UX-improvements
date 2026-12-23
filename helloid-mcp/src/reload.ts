@@ -5,7 +5,7 @@
 
 import { createInterface } from 'node:readline';
 import type { Config } from './config.ts';
-import { ConfigError, loadConfig } from './config.ts';
+import { ConfigError, configWarnings, loadConfig } from './config.ts';
 import { errorMessage, type Logger } from './log.ts';
 import { canonicalJson } from './safety.ts';
 import type { AppContext } from './tools/context.ts';
@@ -59,7 +59,7 @@ export function reloadConfig(context: AppContext, path?: string): string[] {
   } catch (error) {
     return [`config.json NOT reloaded, nothing changed: ${error instanceof ConfigError ? error.message : errorMessage(error)}`];
   }
-  return applyConfig(context, fresh).map((line) => `reload: ${line}`);
+  return [...applyConfig(context, fresh), ...configWarnings(fresh).map((line) => `WARNING ${line}`)].map((line) => `reload: ${line}`);
 }
 
 /** What the server has: per environment its mode and whether it is logged in. */
