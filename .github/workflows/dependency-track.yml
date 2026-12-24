@@ -1,0 +1,49 @@
+name: Dependency Track
+
+# Builds one CycloneDX SBOM for the whole repository (every npm, yarn and composer
+# lockfile) with Trivy and uploads it to Dependency-Track.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate SBOM with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_INCLUDE_DEV_DEPS: true
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'cyclonedx'
+          output: 'sbom.json'
+
+      - name: Check Dependency-Track API key
+        env:
+          DT_KEY: ${{ secrets.DEPENDENCYTRACK_APIKEY }}
+        if: env.DT_KEY == ''
+        run: echo "::warning::Secret DEPENDENCYTRACK_APIKEY is not set; the SBOM will not be uploaded."
+
+      # A Dependency-Track outage should not mark the commit as failed; the step still
+      # shows as failed in the run.
+      - name: Upload SBOM to Dependency-Track
+        uses: DependencyTrack/gh-upload-sbom@331f980a6eba119842052f447c54b09e4888b4c6 # v4.3.0
+        continue-on-error: true
+        with:
+          server-hostname: 'dtapi.thuis.vanrijzewijk.nl'
+          api-key: ${{ secrets.DEPENDENCYTRACK_APIKEY }}
+          project-name: ${{ github.event.repository.name }}
+          project-version: ${{ github.ref_name }}
+          auto-create: true
+          is-latest: true
+          bom-filename: 'sbom.json'
