@@ -2,6 +2,12 @@
 
 Changes to HelloID UX improvements, newest first. Each heading is the script version that Tampermonkey shows. Versions that only changed the script's details (name, address, comments) are not listed.
 
+## 2026-12-28.2
+
+### Unlink button: clearer state
+
+The Unlink button now checks, for each person and system as the rows come into view, whether HelloID manages the entitlement, and is disabled and greyed out when it does not. After an unlink the button shows a green check mark for a moment, then is disabled. The same green check now shows after the other action buttons (such as Export) finish.
+
 ## 2026-12-28.1
 
 ### Unlink in the history of entitlements
