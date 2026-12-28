@@ -1396,33 +1396,38 @@
     // of the history: HelloID stops managing it for that person. For the
     // account, HelloID also unmanages its access and permissions. A row
     // whose entitlement HelloID no longer manages (e.g. after a revoke) has
-    // the button disabled. What HelloID manages is read once, for all
-    // persons, and again after an unlink.
+    // the button disabled. What HelloID manages is read per person and
+    // system, as the rows come into view, and again after an unlink.
     const UNLINK_BTN_CLASS = 'tm-unlink';
     const UNLINK_NAME_HEADERS = ['entitlement', 'entitlement name'];
-    const managed = { keys: null, time: 0, loading: false }; // keys: Set of "personId|entitlementId"
-    const managedKey = (personId, entitlementId) => `${personId}|${entitlementId}`;
+    // Asked per system and person, the same way the click asks (the list of
+    // all persons did not agree with it): the entitlement IDs HelloID manages
+    const managed = new Map(); // "systemId|personId" -> { ids: Set | null, time, loading }
+    const managedPair = (systemId, personId) => `${systemId}|${personId}`;
+    const refreshUnlinkButtons = () => document.querySelectorAll(`.${UNLINK_BTN_CLASS}`).forEach(btn => btn.tmRefresh?.());
 
-    async function loadManaged() {
-        if (!gateway || managed.loading) return;
-        if (managed.keys && Date.now() - managed.time < CACHE_MAX_AGE_MS) return;
-        managed.loading = true;
+    async function loadManaged(systemId, personId) {
+        const key = managedPair(systemId, personId);
+        let entry = managed.get(key);
+        if (!entry) managed.set(key, entry = { ids: null, time: 0, loading: false });
+        if (!gateway || entry.loading || (entry.time && Date.now() - entry.time < CACHE_MAX_AGE_MS)) return;
+        entry.loading = true;
         try {
-            const granted = await fetchFromGateway(`${ENFORCED_STATE_PATH}/granted?skip=0&take=${SETTINGS.fetchAllTake}`);
-            managed.keys = new Set((granted?.pageData ?? []).map(s => managedKey(s.personEntitlementId?.personId, s.personEntitlementId?.entitlementId)));
-            managed.time = Date.now();
+            const query = new URLSearchParams({ skip: 0, take: SETTINGS.fetchAllTake, systems: systemId, person: personId });
+            const granted = (await fetchFromGateway(`${ENFORCED_STATE_PATH}/granted?${query}`))?.pageData ?? [];
+            entry.ids = new Set(granted.filter(s => s.systemId === systemId && s.personEntitlementId?.personId === personId)
+                .map(s => s.personEntitlementId?.entitlementId));
         } catch (e) {
             console.warn('[HelloID UX] Could not read what HelloID manages', e);
-            managed.time = Date.now(); // not again right away
         } finally {
-            managed.loading = false;
+            entry.time = Date.now(); // (also after a failure: not again right away)
+            entry.loading = false;
         }
-        document.querySelectorAll(`.${UNLINK_BTN_CLASS}`).forEach(btn => btn.tmRefresh?.());
+        refreshUnlinkButtons();
     }
 
     function addUnlinkButtons() {
         if (!location.hash.includes(HISTORY_ROUTE)) return;
-        loadManaged();
         document.querySelectorAll(AG_GRIDS).forEach(grid => {
             if (!hasHeader(grid, HISTORY_GRID)) return;
             const nameId = [...grid.querySelectorAll('.ag-header-cell')]
@@ -1446,11 +1451,25 @@
                     const row = rowOf();
                     const personId = row?.personEntitlementId?.personId;
                     const entitlementId = row?.personEntitlementId?.entitlementId;
-                    const known = managed.keys !== null && personId && entitlementId;
-                    const off = Boolean(known) && !managed.keys.has(managedKey(personId, entitlementId));
+                    const systemId = row?.entitlement?.systemIdentifier;
+                    if (systemId && personId) loadManaged(systemId, personId); // (once per person, then kept)
+                    const ids = managed.get(managedPair(systemId, personId))?.ids;
+                    const off = Boolean(ids && entitlementId) && !ids.has(entitlementId);
                     const title = off ? 'Unlink: HelloID does not manage this entitlement for this person (any more)'
                         : 'Unlink: stop HelloID managing this entitlement for this person';
-                    if (btn.disabled !== off && !btn.querySelector('.fa-spin')) btn.disabled = off;
+                    const busy = btn.querySelector('.fa-spin, .fa-check'); // (the result stays as it is for a moment)
+                    if (!busy) {
+                        if (btn.disabled !== off) btn.disabled = off;
+                        // (fully off: no background or border, grey, and no pointer)
+                        const look = off ? '.3' : '';
+                        if (btn.style.opacity !== look) btn.style.opacity = look;
+                        const set = (prop, value) => { if (btn.style[prop] !== value) btn.style[prop] = value; };
+                        set('filter', off ? 'grayscale(1)' : '');
+                        set('cursor', off ? 'not-allowed' : '');
+                        set('background', off ? 'transparent' : '');
+                        set('borderColor', off ? 'transparent' : '');
+                        set('boxShadow', off ? 'none' : '');
+                    }
                     if (btn.title !== title) btn.title = title;
                 };
                 // (a click on a button that is busy is refused by createActionButton itself)
@@ -1476,9 +1495,9 @@
             s.personEntitlementId?.entitlementId === entitlementId);
         const name = row.personRef?.displayName ?? personId;
         if (!state) {
-            managed.time = 0;
+            managed.get(managedPair(systemId, personId))?.ids?.delete(entitlementId);
             await showDialog('Nothing to unlink', `HelloID does not manage this entitlement for ${name} (any more).`);
-            loadManaged();
+            refreshUnlinkButtons();
             return false;
         }
         const type = state.entitlement?.type ?? row.entitlement?.type ?? '?';
@@ -1492,8 +1511,11 @@
         if (!ok) return false;
         await sendToGateway(`${ENFORCED_STATE_PATH}/unmanage/${encodeURIComponent(systemId)}/` +
             encodeURIComponent(state.enforcedStateId), 'POST', {});
-        managed.time = 0;
-        loadManaged();
+        // Disabled after its check mark; the account also covers its access and permissions: read again
+        const known = managed.get(managedPair(systemId, personId));
+        known?.ids?.delete(entitlementId);
+        if (known) known.time = 0;
+        loadManaged(systemId, personId);
         return true;
     }
 
@@ -9503,8 +9525,13 @@
                 }
             }
             icon.className = result;
+            icon.style.color = result === 'fa-solid fa-check' ? '#28a745' : '';
             btn.disabled = false;
-            setTimeout(() => { icon.className = iconClass; }, SETTINGS.copyFeedbackMs);
+            setTimeout(() => {
+                icon.className = iconClass;
+                icon.style.color = '';
+                btn.tmRefresh?.(); // (a button that depends on its row: disabled again if need be)
+            }, SETTINGS.copyFeedbackMs);
         });
         return btn;
     }
