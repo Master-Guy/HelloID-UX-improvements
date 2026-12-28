@@ -2,6 +2,18 @@
 
 Changes to HelloID UX improvements, newest first. Each heading is the script version that Tampermonkey shows. Versions that only changed the script's details (name, address, comments) are not listed.
 
+## 2026-12-28.1
+
+### Unlink in the history of entitlements
+
+On **Entitlements > History**, the name of each action has an Unlink button. After you confirm, HelloID stops managing that entitlement for that person (for the account, also its access and permissions). The button is disabled when HelloID does not manage the entitlement (any more).
+
+## 2026-12-23.1
+
+### Variable library: warning for unsaved changes
+
+Leaving **Automation > Variable library** with changes that are not saved now asks first: changed values, a variable encrypted or no longer encrypted, variables added or deleted, and text in the row for a new variable that was not added with + yet. Links on the page (also **Cancel**) show a dialog that lists the changes; closing the tab, reloading or typing an address shows the browser's "Leave site?" dialog.
+
 ## 2026-12-11.1
 
 ### Export-HelloID.ps1

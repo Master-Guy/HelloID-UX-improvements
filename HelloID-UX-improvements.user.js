@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         HelloID UX improvements
-// @version      2026-12-11.1
+// @version      2026-12-28.1
 // @description  Adds custom improvements to the HelloID admin and provisioning interfaces
 // @updateURL    https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
 // @downloadURL  https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
@@ -436,6 +436,12 @@
         {
             pattern: new RegExp('/audit/system/[^/?]+([?]|$)'),
             onData: (answer) => rememberAuditPersons(answer),
+        },
+        // Variable library: the list, as loaded (also again after a save):
+        // what is shown now is what is saved
+        {
+            pattern: new RegExp('/server/v2/variable/library/?([?]|$)'),
+            onData: () => variablesLoaded(),
         },
     ];
     const watchFor = (url) => WATCHES.find(w => w.pattern.test(url));
@@ -1385,6 +1391,112 @@
         return true;
     }
 
+    // --- Entitlements > History: Unlink in each row ---
+    // The same as Unmanage on the audit log, for the entitlement of one row
+    // of the history: HelloID stops managing it for that person. For the
+    // account, HelloID also unmanages its access and permissions. A row
+    // whose entitlement HelloID no longer manages (e.g. after a revoke) has
+    // the button disabled. What HelloID manages is read once, for all
+    // persons, and again after an unlink.
+    const UNLINK_BTN_CLASS = 'tm-unlink';
+    const UNLINK_NAME_HEADERS = ['entitlement', 'entitlement name'];
+    const managed = { keys: null, time: 0, loading: false }; // keys: Set of "personId|entitlementId"
+    const managedKey = (personId, entitlementId) => `${personId}|${entitlementId}`;
+
+    async function loadManaged() {
+        if (!gateway || managed.loading) return;
+        if (managed.keys && Date.now() - managed.time < CACHE_MAX_AGE_MS) return;
+        managed.loading = true;
+        try {
+            const granted = await fetchFromGateway(`${ENFORCED_STATE_PATH}/granted?skip=0&take=${SETTINGS.fetchAllTake}`);
+            managed.keys = new Set((granted?.pageData ?? []).map(s => managedKey(s.personEntitlementId?.personId, s.personEntitlementId?.entitlementId)));
+            managed.time = Date.now();
+        } catch (e) {
+            console.warn('[HelloID UX] Could not read what HelloID manages', e);
+            managed.time = Date.now(); // not again right away
+        } finally {
+            managed.loading = false;
+        }
+        document.querySelectorAll(`.${UNLINK_BTN_CLASS}`).forEach(btn => btn.tmRefresh?.());
+    }
+
+    function addUnlinkButtons() {
+        if (!location.hash.includes(HISTORY_ROUTE)) return;
+        loadManaged();
+        document.querySelectorAll(AG_GRIDS).forEach(grid => {
+            if (!hasHeader(grid, HISTORY_GRID)) return;
+            const nameId = [...grid.querySelectorAll('.ag-header-cell')]
+                .find(h => UNLINK_NAME_HEADERS.includes(h.textContent.trim().toLowerCase()))?.getAttribute('col-id');
+            if (!nameId) return;
+            grid.querySelectorAll(`div.ag-body-viewport div[role="row"] div[col-id="${CSS.escape(nameId)}"]`).forEach(cell => {
+                const group = cell.querySelector(`.${PINNED_CLASS}`); // (after the copy button)
+                if (!group || group.querySelector(`.${UNLINK_BTN_CLASS}`)) return;
+                // The row as it is now: the grid reuses its cells
+                const rowOf = () => {
+                    const index = parseInt(cell.closest('[role="row"]')?.getAttribute('row-index'), 10);
+                    return Number.isNaN(index) ? null : findGridApi(grid)?.getDisplayedRowAtIndex?.(index)?.data ?? null;
+                };
+                const btn = createActionButton('fa-solid fa-link-slash', 'Unlink', async () => {
+                    const row = rowOf();
+                    if (!row) throw new Error('The action of this row could not be found.');
+                    return unlinkEntitlement(row);
+                });
+                btn.classList.add(UNLINK_BTN_CLASS);
+                btn.tmRefresh = () => {
+                    const row = rowOf();
+                    const personId = row?.personEntitlementId?.personId;
+                    const entitlementId = row?.personEntitlementId?.entitlementId;
+                    const known = managed.keys !== null && personId && entitlementId;
+                    const off = Boolean(known) && !managed.keys.has(managedKey(personId, entitlementId));
+                    const title = off ? 'Unlink: HelloID does not manage this entitlement for this person (any more)'
+                        : 'Unlink: stop HelloID managing this entitlement for this person';
+                    if (btn.disabled !== off && !btn.querySelector('.fa-spin')) btn.disabled = off;
+                    if (btn.title !== title) btn.title = title;
+                };
+                // (a click on a button that is busy is refused by createActionButton itself)
+                cell.addEventListener('mouseenter', () => btn.tmRefresh());
+                group.prepend(btn);
+                cell.style.paddingRight = `${8 + 28 * group.children.length}px`;
+                btn.tmRefresh();
+            });
+        });
+        document.querySelectorAll(`.${UNLINK_BTN_CLASS}`).forEach(btn => btn.tmRefresh?.());
+    }
+
+    // Asks first. True when it is done.
+    async function unlinkEntitlement(row) {
+        if (!gateway) throw new Error('No request of HelloID seen yet. Reload the page and try again.');
+        const personId = row.personEntitlementId?.personId;
+        const entitlementId = row.personEntitlementId?.entitlementId;
+        const systemId = row.entitlement?.systemIdentifier;
+        if (!personId || !entitlementId || !systemId) throw new Error('Could not tell which person, entitlement or system this row is about.');
+        const query = new URLSearchParams({ skip: 0, take: SETTINGS.fetchAllTake, systems: systemId, person: personId });
+        const granted = (await fetchFromGateway(`${ENFORCED_STATE_PATH}/granted?${query}`))?.pageData ?? [];
+        const state = granted.find(s => s.systemId === systemId && s.personEntitlementId?.personId === personId &&
+            s.personEntitlementId?.entitlementId === entitlementId);
+        const name = row.personRef?.displayName ?? personId;
+        if (!state) {
+            managed.time = 0;
+            await showDialog('Nothing to unlink', `HelloID does not manage this entitlement for ${name} (any more).`);
+            loadManaged();
+            return false;
+        }
+        const type = state.entitlement?.type ?? row.entitlement?.type ?? '?';
+        const label = `${type}: ${state.entitlementName ?? state.entitlement?.displayName ?? row.entitlement?.displayName ?? '?'}` +
+            (state.entitlement?.permissionDefinitionDisplayName ? ` (${state.entitlement.permissionDefinitionDisplayName})` : '');
+        const ok = await showDialog(`Unlink ${name}`,
+            `HelloID stops managing this entitlement of ${name}:\n\n- ${label}\n\n` +
+            (type === 'Account' ? 'As this is the account, its access and permissions are unmanaged too.\n\n' : '') +
+            'What it has in the system stays as it is; HelloID no longer changes or removes it.',
+            { confirm: true, confirmLabel: 'Unlink', confirmClass: 'btn-warning', confirmIcon: 'fa-solid fa-link-slash' });
+        if (!ok) return false;
+        await sendToGateway(`${ENFORCED_STATE_PATH}/unmanage/${encodeURIComponent(systemId)}/` +
+            encodeURIComponent(state.enforcedStateId), 'POST', {});
+        managed.time = 0;
+        loadManaged();
+        return true;
+    }
+
     // --- Business rules: Clone as a link ---
     // HelloID's Clone copies the rule (a request), then opens the copy.
     // Our link's address is that of the rules page with the rule to copy
@@ -1527,8 +1639,8 @@
         // Evaluations: actions of the selected evaluation
         ...['System', 'Person', 'Entitlement name'].map(header => (
             { host: 'helloid-tab-control', header, route: EVALUATIONS_ROUTE })),
-        // Entitlements: Granted and History tabs
-        ...['System', 'Person', 'Entitlement name'].map(header => (
+        // Entitlements: Granted and History tabs (History calls it "Entitlement")
+        ...['System', 'Person', 'Entitlement name', 'Entitlement'].map(header => (
             { header, route: ENTITLEMENTS_ROUTE })),
         // Persons > Audit logs
         ...['System', 'Message'].map(header => ({ header, route: AUDIT_LOGS_ROUTE })),
@@ -13303,6 +13415,126 @@
     }
 
     // =====================================================================
+    // Variable library: unsaved changes
+    // =====================================================================
+    // Leaving the page with changes that are not saved asks first: a
+    // changed value, a variable encrypted or no longer encrypted, one
+    // added or deleted, or text in the row for a new variable that was
+    // not added with + yet. A link on the page (also Cancel) gets our own
+    // dialog, which lists the changes; closing the tab, reloading or
+    // typing an address gets the browser's "Leave site?" (it can't be
+    // replaced).
+    // The page has no state of its own we can read, so the rows are
+    // compared with how they were at the first click or key in the list
+    // after it was loaded (before that, only the row for a new variable is
+    // there). The list is loaded again after a save: then that starts over.
+
+    const VARIABLE_LIBRARY_PAGE = /^\/admin\/variablelibrary\/?$/i;
+    const VARIABLE_LIST = 'helloid-variable-library';
+    const VARIABLE_ROW = `${VARIABLE_LIST} tr[helloid-variable-editor]`;
+    let variablesListed = false; // HelloID has its list (see WATCHES)
+    let variablesBaseline = null; // name -> { value, secret }; null: none yet
+    let leavingVariables = false; // the user chose to leave: don't ask again
+
+    const onVariableLibrary = () => pageWindow.top === pageWindow.self && VARIABLE_LIBRARY_PAGE.test(location.pathname);
+
+    function variablesLoaded() {
+        variablesListed = true;
+        variablesBaseline = null;
+    }
+
+    // The rows of the list; newRow: the row for a new variable (the one
+    // with the + button)
+    function readVariableRows() {
+        const variables = new Map();
+        let newRow = null;
+        document.querySelectorAll(VARIABLE_ROW).forEach(row => {
+            if (row.querySelector('.col-actions i.fa-plus')) {
+                newRow = row;
+                return;
+            }
+            const name = row.querySelector('.col-name input')?.value ?? '';
+            // (the same name twice: both are kept)
+            let key = name;
+            for (let n = 2; variables.has(key); n++) key = `${name} (${n})`;
+            variables.set(key, {
+                value: row.querySelector('.col-value input')?.value ?? '',
+                // The first button: encrypt or not, blue when encrypted
+                secret: !!row.querySelector('.col-actions button')?.classList.contains('btn-complete'),
+            });
+        });
+        return { variables, newRow };
+    }
+
+    // What is not saved, as lines of text; none: an empty list
+    function unsavedVariableChanges() {
+        if (!onVariableLibrary()) return [];
+        const { variables, newRow } = readVariableRows();
+        const lines = [];
+        if (variablesBaseline) {
+            const changed = [];
+            const added = [];
+            variables.forEach((now, name) => {
+                const before = variablesBaseline.get(name);
+                if (!before) {
+                    added.push(name);
+                    return;
+                }
+                const what = [
+                    before.value !== now.value && 'value',
+                    before.secret !== now.secret && (now.secret ? 'encrypted' : 'no longer encrypted'),
+                ].filter(Boolean);
+                if (what.length) changed.push(`${name} (${what.join(', ')})`);
+            });
+            const deleted = [...variablesBaseline.keys()].filter(name => !variables.has(name));
+            if (changed.length) lines.push(`Changed: ${changed.join(', ')}`);
+            if (added.length) lines.push(`Added: ${added.join(', ')}`);
+            if (deleted.length) lines.push(`Deleted: ${deleted.join(', ')}`);
+        }
+        if (newRow && [...newRow.querySelectorAll('input')].some(input => input.value !== '')) {
+            lines.push('The row for a new variable has text that was not added with + yet.');
+        }
+        return lines;
+    }
+
+    // The first click or key in the list: remember the rows as they are
+    function rememberVariables(e) {
+        if (variablesBaseline || !variablesListed || !onVariableLibrary() || !e.target.closest?.(VARIABLE_LIST)) return;
+        variablesBaseline = readVariableRows().variables;
+    }
+    ['pointerdown', 'keydown', 'focusin'].forEach(type => document.addEventListener(type, rememberVariables, true));
+
+    // A link to another page: our dialog first
+    document.addEventListener('click', (e) => {
+        if (leavingVariables || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+        const link = e.target.closest?.('a[href]');
+        if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
+        const href = link.getAttribute('href');
+        if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return;
+        const url = new URL(link.href, location.href);
+        if (!/^https?:$/.test(url.protocol) || (url.pathname === location.pathname && url.search === location.search)) return;
+        const lines = unsavedVariableChanges();
+        if (!lines.length) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        showDialog('Variable library: changes not saved',
+            `These changes are not saved:\n\n${lines.join('\n')}\n\nLeave the page anyway? The changes are lost.`,
+            { confirm: true, confirmLabel: 'Leave without saving', confirmClass: 'btn-danger', confirmIcon: 'fa-solid fa-arrow-right-from-bracket' })
+            .then(leave => {
+                if (!leave) return;
+                leavingVariables = true;
+                location.assign(url.href);
+            });
+    }, true);
+
+    // Any other way of leaving: the browser asks
+    window.addEventListener('beforeunload', (e) => {
+        if (leavingVariables || !unsavedVariableChanges().length) return;
+        e.preventDefault();
+        e.returnValue = ''; // (older browsers)
+    });
+
+    // =====================================================================
     // Password fields: show what is typed
     // =====================================================================
     // Every password field gets an eye button on its right edge: a click
@@ -13544,6 +13776,7 @@
                 addSaButtons();
                 addCloneLinks();
                 addUnmanageButtons();
+                addUnlinkButtons();
                 openPendingClone();
                 addRevealButtons();
                 addGridFlagButtons();

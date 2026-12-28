@@ -248,6 +248,10 @@ The Clone button of a business rule is a link: Ctrl+click or the middle mouse bu
 
 On the **Audit Logs** tab of a target system, each person has an Unmanage button (a broken link). It shows what HelloID manages for that person on that system, and after you confirm, HelloID stops managing it, as with Unmanage on the person's Entitlements tab: the account with its access and permissions, or each entitlement when there is no account. Nothing is changed in the system itself. This also works for persons who are no longer in the Persons list, and can't be opened there.
 
+### Unlink in the history of entitlements
+
+On **Entitlements > History**, the entitlement name of each action has an Unlink button (a broken link). After you confirm, HelloID stops managing that entitlement for that person; for the account, also its access and permissions. What exists in the system is not changed. The button is disabled when HelloID does not manage the entitlement (any more), for example after a revoke.
+
 ### Show what is typed in password fields
 
 Every password field gets an eye button on its right edge. Click it to see what you typed, and click it again to hide it.
