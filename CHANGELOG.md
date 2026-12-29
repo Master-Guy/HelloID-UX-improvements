@@ -2,6 +2,16 @@
 
 Changes to HelloID UX improvements, newest first. Each heading is the script version that Tampermonkey shows. Versions that only changed the script's details (name, address, comments) are not listed.
 
+## 2026-12-29.2
+
+### Business rules: collapsible Persons panel
+
+On the **Rules** tab, a small chevron button between the rules and the Persons panel hides the persons, so the rules get the whole width. The panel slides open and closed (0.75 seconds), and while it is closed a vertical "Persons" title under the button shows that something is there. Clicking the title also opens it. The choice is stored in Tampermonkey and applies to all tabs.
+
+### Business rules: narrower columns
+
+On the **Rules** tab, the Entitlements, Persons and Published/Draft columns are at most 125 px wide, and the column with the three buttons at most 135 px, so the rule names get the rest of the room.
+
 ## 2026-12-29.1
 
 ### Persons no longer returned from the source system

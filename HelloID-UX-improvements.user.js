@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         HelloID UX improvements
-// @version      2026-12-29.1
+// @version      2026-12-29.2
 // @description  Adds custom improvements to the HelloID admin and provisioning interfaces
 // @updateURL    https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
 // @downloadURL  https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
@@ -8526,6 +8526,101 @@
             });
         });
     }
+    // =====================================================================
+    // Business rules > Rules: collapse the Persons panel
+    // =====================================================================
+    // The rules grid and the persons of the selected rule sit side by side
+    // (65% / 35%). A small button between them hides the persons, so the
+    // rules get the whole width. Kept in Tampermonkey, for all tabs.
+
+    const PERSONS_TOGGLE_CLASS = 'tm-persons-toggle';
+    const PERSONS_COLLAPSED_KEY = 'personsCollapsed';
+
+    const PERSONS_ANIMATION = '.75s ease';
+
+    function applyPersonsCollapsed(persons, rules, box) {
+        const btn = box.querySelector('button');
+        const label = box.querySelector('h4');
+        const collapsed = GM_getValue(PERSONS_COLLAPSED_KEY, false) === true;
+        const set = (el, prop, value) => { if (el.style[prop] !== value) el.style[prop] = value; };
+        // Both panels get an explicit width, so it can be animated; the
+        // transition is only switched on after the first one has been set
+        // (the page does not slide on load)
+        const animate = box.dataset.tmReady === '1';
+        set(persons, 'flex', collapsed ? '0 1 0%' : '0 1 35%');
+        set(rules, 'flex', collapsed ? '1 1 100%' : '1 1 65%');
+        set(persons, 'minWidth', '0');
+        set(persons, 'overflow', 'hidden');
+        set(persons, 'opacity', collapsed ? '0' : '1');
+        set(persons, 'pointerEvents', collapsed ? 'none' : '');
+        set(label, 'opacity', collapsed ? '1' : '0');
+        set(label, 'pointerEvents', collapsed ? '' : 'none');
+        set(label, 'maxHeight', collapsed ? '200px' : '0');
+        // The grid on the left only follows its container once the animation
+        // is over: make it fit its width at every frame meanwhile
+        if (animate && box.dataset.tmState !== String(collapsed)) {
+            const api = findGridApi(rules.querySelector(AG_GRIDS) ?? rules);
+            const end = performance.now() + 900;
+            const follow = () => {
+                try { api?.sizeColumnsToFit?.(); } catch { /* grid is gone */ }
+                pageWindow.dispatchEvent(new Event('resize'));
+                if (performance.now() < end) requestAnimationFrame(follow);
+            };
+            follow();
+        }
+        box.dataset.tmState = String(collapsed);
+        if (!animate) {
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                const transition = (props) => props.map(p => `${p} ${PERSONS_ANIMATION}`).join(', ');
+                persons.style.transition = transition(['flex-basis', 'opacity']);
+                rules.style.transition = transition(['flex-basis']);
+                label.style.transition = transition(['opacity', 'max-height']);
+                box.dataset.tmReady = '1';
+            }));
+        }
+        const icon = btn.querySelector('i');
+        const iconClass = collapsed ? 'fa-solid fa-chevron-left' : 'fa-solid fa-chevron-right';
+        if (icon.className !== iconClass) icon.className = iconClass;
+        const title = collapsed ? 'Show the persons of the selected rule' : 'Hide the persons, to give the rules more room';
+        if (btn.title !== title) btn.title = title;
+    }
+
+    function addPersonsToggle() {
+        if (!onRulesTab()) return;
+        document.querySelectorAll('helloid-stored-persons-in-rule').forEach(persons => {
+            const rules = persons.parentElement?.querySelector(':scope > helloid-rules-grid');
+            if (!rules) return;
+            let box = persons.parentElement.querySelector(`:scope > .${PERSONS_TOGGLE_CLASS}`);
+            if (!box) {
+                box = document.createElement('div');
+                box.className = PERSONS_TOGGLE_CLASS;
+                Object.assign(box.style, { flex: '0 0 auto', alignSelf: 'flex-start', margin: '0 4px', display: 'flex',
+                    flexDirection: 'column', alignItems: 'center', gap: '8px' });
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn btn-default btn-xs';
+                btn.style.height = '24px';
+                btn.appendChild(document.createElement('i'));
+                // The title, turned 90 degrees counter-clockwise, under the button
+                const label = document.createElement('h4');
+                label.textContent = 'Persons';
+                Object.assign(label.style, { margin: '0', writingMode: 'vertical-rl', transform: 'rotate(180deg)', fontWeight: 'bold',
+                    whiteSpace: 'nowrap', overflow: 'hidden', cursor: 'pointer', userSelect: 'none' });
+                const toggle = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    GM_setValue(PERSONS_COLLAPSED_KEY, GM_getValue(PERSONS_COLLAPSED_KEY, false) !== true);
+                    addPersonsToggle();
+                };
+                btn.addEventListener('click', toggle);
+                label.addEventListener('click', toggle);
+                box.append(btn, label);
+                persons.before(box);
+            }
+            applyPersonsCollapsed(persons, rules, box);
+        });
+    }
+
 
     // =====================================================================
     // All grids: resizable columns
@@ -8607,13 +8702,16 @@
     // grid API: { colId: px }. Set through the column definitions, so the
     // grid keeps them, also when it fits the columns to its width again.
     const minColumnWidths = new WeakMap();
+    // Maximum widths, the same way (an upper limit that stays while the
+    // other limits are dropped, see withResizable)
+    const maxColumnWidths = new WeakMap();
 
     const columnKey = (d) => d.colId ?? d.field;
 
-    function needsResizable(defs, mins = {}) {
+    function needsResizable(defs, mins = {}, maxs = {}) {
         return defs.some(d => d.children
-            ? needsResizable(d.children, mins)
-            : d.resizable !== true || d.maxWidth != null ||
+            ? needsResizable(d.children, mins, maxs)
+            : d.resizable !== true || d.maxWidth !== maxs[columnKey(d)] ||
               d.minWidth !== mins[columnKey(d)] ||
               (mins[columnKey(d)] != null && (d.width ?? 0) < mins[columnKey(d)]));
     }
@@ -8622,17 +8720,38 @@
     // resizing even with resizable: true. Drop both limits; each column
     // keeps its current width as starting point. Only our own minimum
     // widths stay.
-    function withResizable(defs, mins = {}) {
+    function withResizable(defs, mins = {}, maxs = {}) {
         return defs.map(d => {
-            if (d.children) return { ...d, children: withResizable(d.children, mins) };
+            if (d.children) return { ...d, children: withResizable(d.children, mins, maxs) };
             const min = mins[columnKey(d)];
             return {
                 ...d,
                 resizable: true,
                 minWidth: min,
-                maxWidth: undefined,
+                maxWidth: maxs[columnKey(d)],
                 ...(min != null && (d.width ?? 0) < min ? { width: min } : {}),
             };
+        });
+    }
+
+    function setMaxColumnWidth(api, colId, px) {
+        const maxs = maxColumnWidths.get(api) ?? {};
+        if (maxs[colId] === px) return;
+        maxs[colId] = px;
+        maxColumnWidths.set(api, maxs);
+        applyResizable(api);
+    }
+
+    // Business rules > Rules: columns that don't need more room than this
+    // (px), by column ID; the rest of the grid gets what they leave
+    const RULES_MAX_WIDTHS = { configuredEntitlementCount: 125, personInRuleLastEvaluationCount: 125, '0': 125, '1': 135 };
+
+    function limitRulesColumns() {
+        if (!onRulesTab()) return;
+        document.querySelectorAll('helloid-rules-grid ag-grid-angular').forEach(gridEl => {
+            const api = findGridApi(gridEl);
+            if (!api?.getColumnDefs()) return;
+            Object.entries(RULES_MAX_WIDTHS).forEach(([id, px]) => setMaxColumnWidth(api, id, px));
         });
     }
 
@@ -8721,8 +8840,9 @@
         if (applyingResizable) return;
         const defs = api.getColumnDefs();
         const mins = minColumnWidths.get(api);
-        if (!defs || !needsResizable(defs, mins)) return;
-        setColumnDefs(api, withResizable(defs, mins));
+        const maxs = maxColumnWidths.get(api);
+        if (!defs || !needsResizable(defs, mins, maxs)) return;
+        setColumnDefs(api, withResizable(defs, mins, maxs));
     }
 
     function setColumnDefs(api, newDefs) {
@@ -14010,7 +14130,9 @@
                 addFilterPanelSearch();
                 addHistoryRangeFilter();
                 addRuleCountFilter();
+                addPersonsToggle();
                 makeGridsResizable();
+                limitRulesColumns();
                 applyPageColumnWidths();
                 addUsageColumn();
             });
