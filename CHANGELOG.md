@@ -2,6 +2,20 @@
 
 Changes to HelloID UX improvements, newest first. Each heading is the script version that Tampermonkey shows. Versions that only changed the script's details (name, address, comments) are not listed.
 
+## 2026-12-29.1
+
+### Persons no longer returned from the source system
+
+On **Entitlements > History** and on the **Audit Logs** tab of a target system, a person who is no longer in the Persons list gets a warning icon in the Person column, just before the copy button. Hover over it for the message and the person's last activity. The Person header has a filter button that shows only these persons (on Audit Logs, all rows are fetched for it).
+
+### Filter panels: select all
+
+The "Select all ..." button of a filter panel (such as Categories on the Business rules page) now deselects everything when at least one visible item is ticked, and only selects everything when nothing is ticked.
+
+### Fixes
+
+The buttons in a name cell no longer overlap long names: the room reserved for them is no longer overridden by the grid's own styles.
+
 ## 2026-12-28.2
 
 ### Unlink button: clearer state

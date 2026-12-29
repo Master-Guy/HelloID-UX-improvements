@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         HelloID UX improvements
-// @version      2026-12-28.2
+// @version      2026-12-29.1
 // @description  Adds custom improvements to the HelloID admin and provisioning interfaces
 // @updateURL    https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
 // @downloadURL  https://raw.githubusercontent.com/Master-Guy/HelloID-UX-improvements/refs/heads/main/HelloID-UX-improvements.user.js
@@ -387,7 +387,15 @@
             pattern: new RegExp('/rule-enforcement/api/actions/history/overview([?]|$)'),
             filter: (all) => filterHistory(all),
             route: HISTORY_ROUTE,
-            active: () => hasHistoryRange(),
+            active: () => hasHistoryRange() || goneOnly(),
+        },
+        // Target system > Audit Logs tab: only while the filter on persons
+        // no longer returned is on (all rows are fetched then)
+        {
+            pattern: new RegExp('/audit/system/[^/?]+([?]|$)'),
+            filter: (all) => filterAuditLog(all),
+            route: 'tab=Audit',
+            active: () => goneOnly() && Boolean(auditSystemId()),
         },
         // Business rules > Rules tab: only while a filter on the number of
         // entitlements or persons is set
@@ -616,13 +624,13 @@
     const origFetch = pageWindow.fetch;
     pageWindow.fetch = async function (input, init) {
         const url = input instanceof pageWindow.Request ? input.url : String(input);
-        const watch = watchFor(url);
+        const intercept = interceptFor(url);
+        const watch = intercept ? null : watchFor(url);
         if (watch) {
             const response = await origFetch.call(this, input, init);
             if (response.ok) response.clone().text().then(text => watched(watch, text), () => {});
             return response;
         }
-        const intercept = interceptFor(url);
         if (!intercept) return origFetch.call(this, input, init);
 
         // skip and take in the body: read it (a body that isn't JSON goes
@@ -955,15 +963,15 @@
                 }
             }
 
-            // Button label: "Deselect all" when every visible item is ticked
+            // Button label: "Deselect all" when any visible item is ticked
             const btn = panel.querySelector(`.${SELECT_BTN_CLASS}`);
             if (btn) {
                 const visible = items.filter(isShown);
-                const allChecked = visible.length > 0 && visible.every(i => itemCheckbox(i)?.checked);
+                const anyChecked = visible.some(i => itemCheckbox(i)?.checked);
                 setText(btn.querySelector('span'),
-                    `${allChecked ? 'Deselect' : 'Select'} all ${plural(panelName(panel))}`);
+                    `${anyChecked ? 'Deselect' : 'Select'} all ${plural(panelName(panel))}`);
                 const icon = btn.querySelector('i');
-                const iconClass = allChecked ? 'fa-regular fa-square' : 'fa-solid fa-check-square';
+                const iconClass = anyChecked ? 'fa-regular fa-square' : 'fa-solid fa-check-square';
                 if (icon.className !== iconClass) icon.className = iconClass;
             }
         });
@@ -980,10 +988,10 @@
     // so HelloID handles each change as if clicked by hand.
     function toggleVisible(host, panel) {
         const visible = panelItems(panel).filter(isShown);
-        const allChecked = visible.length > 0 && visible.every(i => itemCheckbox(i)?.checked);
+        const anyChecked = visible.some(i => itemCheckbox(i)?.checked);
         visible.forEach(item => {
             const checkbox = itemCheckbox(item);
-            if (checkbox && checkbox.checked === allChecked) checkbox.click();
+            if (checkbox && checkbox.checked === anyChecked) checkbox.click();
         });
         refreshFilterPanels(host);
     }
@@ -1475,7 +1483,7 @@
                 // (a click on a button that is busy is refused by createActionButton itself)
                 cell.addEventListener('mouseenter', () => btn.tmRefresh());
                 group.prepend(btn);
-                cell.style.paddingRight = `${8 + 28 * group.children.length}px`;
+                cell.style.setProperty("padding-right", `${8 + 28 * group.children.length}px`, "important");
                 btn.tmRefresh();
             });
         });
@@ -1517,6 +1525,184 @@
         if (known) known.time = 0;
         loadManaged(systemId, personId);
         return true;
+    }
+
+    // --- Person column: persons no longer returned from the source system ---
+    // A person that is no longer in HelloID's Persons list gets a warning
+    // in the Person column of the Entitlements > History grid and of the
+    // target system's Audit Logs grid. The History grid also gets a filter
+    // for them. HelloID keeps no date for when a person went, so there is
+    // no "since": the warning says only that the person is gone.
+    const PERSONS_PATH = '/service/provisioning-integration/api/vault/latest/persons-overview';
+    const GONE_WARNING_CLASS = 'tm-person-gone';
+    const GONE_FILTER_CLASS = 'tm-person-gone-filter';
+    const GONE_FILTER_KEY = 'tm-helloid-person-gone'; // in sessionStorage
+    const GONE_TEXT = 'This person is no longer returned from the source system';
+    const knownPersons = { ids: null, time: 0, loading: false }; // IDs of the persons in the Persons list
+
+    const goneOnly = () => sessionGet(GONE_FILTER_KEY, false) === true;
+    // Unknown (not loaded yet) counts as present
+    const personGone = (personId) => Boolean(personId && knownPersons.ids && !knownPersons.ids.has(personId));
+
+    async function loadKnownPersons() {
+        if (!gateway || knownPersons.loading || (knownPersons.time && Date.now() - knownPersons.time < CACHE_MAX_AGE_MS)) return;
+        knownPersons.loading = true;
+        try {
+            const query = new URLSearchParams({ skip: 0, take: SETTINGS.fetchAllTake, search: '', cachebust: Date.now() });
+            const rows = (await fetchFromGateway(`${PERSONS_PATH}?${query}`))?.pageData;
+            if (Array.isArray(rows)) knownPersons.ids = new Set(rows.map(p => p.personId));
+        } catch (e) {
+            console.warn('[HelloID UX] Could not read the Persons list', e);
+        } finally {
+            knownPersons.time = Date.now(); // (also after a failure: not again right away)
+            knownPersons.loading = false;
+        }
+        if (knownPersons.ids && goneOnly()) reloadGoneGrids(); // the rows, through the filter
+        addPersonGoneWarnings();
+    }
+
+    // The last activity of a person (the newest entry of their audit log),
+    // as the best date there is: HelloID keeps no date for when the person went
+    const PERSON_AUDIT_PATH = (id) => `/api/connectors/shared/audit/person/${encodeURIComponent(id)}?take=20`;
+    const lastActivity = new Map(); // person ID -> { time (ms, or null), promise }
+
+    function loadLastActivity(personId) {
+        if (!personId || !gateway) return Promise.resolve();
+        if (!lastActivity.has(personId)) {
+            const entry = { time: null };
+            entry.promise = fetchFromGateway(PERSON_AUDIT_PATH(personId)).then(answer => {
+                const times = rowsOf(answer).map(row => Date.parse(row?.time)).filter(t => !Number.isNaN(t));
+                entry.time = times.length ? Math.max(...times) : null;
+            }, (e) => {
+                console.warn('[HelloID UX] Could not read the last activity', e);
+                lastActivity.delete(personId); // (tried again next time)
+            });
+            lastActivity.set(personId, entry);
+        }
+        return lastActivity.get(personId).promise;
+    }
+
+    function goneTitle(personId) {
+        const time = lastActivity.get(personId)?.time;
+        return time == null ? GONE_TEXT
+            : `${GONE_TEXT}. Last activity: ${new Date(time).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`;
+    }
+
+    // Target system > Audit Logs, with the filter on: all rows, those of
+    // persons no longer returned (the persons of the rows are remembered
+    // for Unmanage, as the watch on this request is not used now)
+    function filterAuditLog(all) {
+        rememberAuditPersons(all);
+        return knownPersons.ids ? all.filter(row => personGone(row?.person?.personId)) : all;
+    }
+
+    function reloadGoneGrids() {
+        document.querySelectorAll(AG_GRIDS).forEach(gridEl => {
+            if (!GONE_GRIDS.some(c => c.test(gridEl))) return;
+            const api = findGridApi(gridEl);
+            if (typeof api?.purgeInfiniteCache === 'function') api.purgeInfiniteCache();
+            else api?.refreshInfiniteCache?.();
+        });
+    }
+
+    const GONE_GRIDS = [
+        // History: header of the column, row -> person ID
+        { test: (grid) => location.hash.includes(HISTORY_ROUTE) && hasHeader(grid, HISTORY_GRID), header: 'person',
+          personId: (row) => row?.personEntitlementId?.personId },
+        // Audit Logs of a target system
+        { test: (grid) => Boolean(auditSystemId()) && grid.matches('helloid-audit-log-overview ag-grid-angular'),
+          colId: 'person.displayName', personId: (row) => row?.person?.personId },
+    ];
+
+    function addPersonGoneWarnings() {
+        const onGrid = location.hash.includes(HISTORY_ROUTE) || auditSystemId();
+        if (!onGrid) return;
+        document.querySelectorAll(AG_GRIDS).forEach(grid => {
+            const config = GONE_GRIDS.find(c => c.test(grid));
+            if (!config) return;
+            const colId = config.colId ?? [...grid.querySelectorAll('.ag-header-cell')]
+                .find(h => h.textContent.trim().toLowerCase() === config.header)?.getAttribute('col-id');
+            if (!colId) return;
+            loadKnownPersons();
+            if (!knownPersons.ids) return;
+            const api = findGridApi(grid);
+            grid.querySelectorAll(`div.ag-body-viewport div[role="row"] div[col-id="${CSS.escape(colId)}"]`).forEach(cell => {
+                const group = cell.querySelector(`.${PINNED_CLASS}`); // (after the copy button)
+                if (!group) return;
+                const index = parseInt(cell.closest('[role="row"]')?.getAttribute('row-index'), 10);
+                const row = Number.isNaN(index) ? null : api?.getDisplayedRowAtIndex?.(index)?.data;
+                const personId = config.personId(row);
+                const gone = personGone(personId);
+                let icon = cell.querySelector(`.${GONE_WARNING_CLASS}`);
+                if (gone && !icon) {
+                    icon = document.createElement('i');
+                    icon.className = `fa-solid fa-warning ${GONE_WARNING_CLASS}`;
+                    // The width of a button, so the room reserved for the group is right
+                    Object.assign(icon.style, { color: '#f0ad4e', width: '26px', textAlign: 'center', alignSelf: 'center', cursor: 'help' });
+                    // The last activity is looked up when the pointer comes
+                    icon.addEventListener('mouseenter', async () => {
+                        const id = icon.dataset.personId;
+                        await loadLastActivity(id);
+                        if (icon.dataset.personId === id) icon.title = goneTitle(id);
+                    });
+                    // In the button group, just before the copy button
+                    const copy = group.querySelector(`.${COPY_BTN_CLASS}`);
+                    if (copy) group.insertBefore(icon, copy);
+                    else group.append(icon);
+                } else if (!gone && icon) {
+                    icon.remove();
+                }
+                if (gone && icon && icon.dataset.personId !== personId) {
+                    icon.dataset.personId = personId;
+                    icon.title = goneTitle(personId);
+                }
+                const width = group.children.length * 28;
+                const padding = `${8 + width}px`;
+                if (cell.style.getPropertyValue("padding-right") !== padding) cell.style.setProperty("padding-right", padding, "important");
+            });
+        });
+    }
+
+    function updateGoneFilterButtons() {
+        const on = goneOnly();
+        const color = statusColor[on ? ButtonStatus.ENABLED : ButtonStatus.UNKNOWN];
+        const title = on ? `Showing only persons no longer returned from the source system. Click to show all.`
+            : 'Show only persons that are no longer returned from the source system';
+        document.querySelectorAll(`.${GONE_FILTER_CLASS}`).forEach(btn => {
+            if (btn.style.color !== color) btn.style.color = color;
+            if (btn.title !== title) btn.title = title;
+        });
+    }
+
+    // The Person header of the History and Audit Logs grids: a filter button
+    function addPersonGoneFilter() {
+        if (!location.hash.includes(HISTORY_ROUTE) && !auditSystemId()) return;
+        document.querySelectorAll(AG_GRIDS).forEach(grid => {
+            const config = GONE_GRIDS.find(c => c.test(grid));
+            if (!config || grid.querySelector(`.${GONE_FILTER_CLASS}`)) return;
+            const header = [...grid.querySelectorAll('.ag-header-cell')]
+                .find(h => (config.colId ? h.getAttribute('col-id') === config.colId
+                    : h.textContent.trim().toLowerCase() === config.header));
+            if (!header) return;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `btn btn-default btn-xs ${GONE_FILTER_CLASS}`;
+            const icon = document.createElement('i');
+            icon.className = 'fa-solid fa-warning';
+            btn.appendChild(icon);
+            Object.assign(btn.style, { flexShrink: '0', marginLeft: 'auto', order: '1' });
+            btn.addEventListener('mousedown', (e) => e.stopPropagation());
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                sessionSet(GONE_FILTER_KEY, !goneOnly());
+                updateGoneFilterButtons();
+                loadKnownPersons();
+                reloadGoneGrids(); // through the filter (or, once the Persons list is in, again)
+            });
+            (header.querySelector('.ag-header-cell-comp-wrapper') ?? header).appendChild(btn);
+            updateGoneFilterButtons();
+        });
     }
 
     // --- Business rules: Clone as a link ---
@@ -1762,7 +1948,7 @@
         if (getComputedStyle(cell).position === 'static') cell.style.position = 'relative';
 
         // Reserve room so long names end in "..." before the buttons
-        cell.style.paddingRight = `${8 + 28 * buttons.length}px`;
+        cell.style.setProperty("padding-right", `${8 + 28 * buttons.length}px`, "important");
 
         cell.appendChild(group);
     }
@@ -8153,7 +8339,10 @@
     // minute. An action that hasn't finished is in no range.
     function filterHistory(all) {
         const { from, to } = historyRange();
+        const goneFilter = goneOnly() && knownPersons.ids; // (not loaded yet: loaded, then the rows again)
         return all.filter(row => {
+            if (goneFilter && !personGone(row?.personEntitlementId?.personId)) return false;
+            if (from === null && to === null) return true;
             const t = row?.finishedOn ? new Date(row.finishedOn).getTime() : NaN;
             return !Number.isNaN(t) && (from === null || t >= from) && (to === null || t < to + MINUTE_MS);
         });
@@ -10151,7 +10340,7 @@
                     });
                     btn.classList.add(NOTIFICATION_ROW_EXPORT_CLASS);
                     group.prepend(btn);
-                    cell.style.paddingRight = `${8 + 28 * group.children.length}px`;
+                    cell.style.setProperty("padding-right", `${8 + 28 * group.children.length}px`, "important");
                 });
             });
         }
@@ -13757,6 +13946,12 @@
         if (sessionGet(HISTORY_RANGE_KEY, null) !== null) sessionSet(HISTORY_RANGE_KEY, null);
         historyDefault = null;
 
+        // Entitlements > History: filter on persons no longer returned
+        if (goneOnly()) {
+            sessionSet(GONE_FILTER_KEY, false);
+            updateGoneFilterButtons();
+        }
+
         // Business rules > Rules: filter on the number of entitlements and persons
         if (sessionGet(RULE_COUNT_KEY, null) !== null) sessionSet(RULE_COUNT_KEY, null);
 
@@ -13804,6 +13999,8 @@
                 addCloneLinks();
                 addUnmanageButtons();
                 addUnlinkButtons();
+                addPersonGoneWarnings();
+                addPersonGoneFilter();
                 openPendingClone();
                 addRevealButtons();
                 addGridFlagButtons();
